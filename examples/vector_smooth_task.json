@@ -1,0 +1,20 @@
+{
+  "messageType": "analysis_task",
+  "taskId": "demo-vector-smooth-001",
+  "messageContent": {
+    "prompt": "对我上传的 shp 使用矢量平滑工具进行后处理，并增加面积字段",
+    "inputs": [
+      {
+        "id": "building",
+        "uri": "/data/input/building.shp",
+        "role": "building",
+        "kind": "vector"
+      }
+    ],
+    "parameters": {
+      "iterations": 2,
+      "ratio": 0.25
+    },
+    "outputDir": "/data/output/demo-vector-smooth-001"
+  }
+}

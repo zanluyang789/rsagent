@@ -1,0 +1,30 @@
+services:
+  rs-agent:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.11-slim-bookworm}
+    image: ${AGENT_IMAGE:-rs-analysis-agent:0.4.0-arm64}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AGENT_DOCKER_ENABLED: "true"
+      AGENT_DOCKER_NETWORK: rs-analysis-net
+      AGENT_DOCKER_DATA_MOUNT: ${DATA_HOST_DIR}:/data
+      AGENT_DOCKER_MODEL_MOUNT: ${MODEL_HOST_DIR}:/models:ro
+      GENERATED_TOOL_IMAGE: ${GENERATED_TOOL_IMAGE:-rs-analysis-agent:0.4.0-arm64}
+    volumes:
+      - ${DATA_HOST_DIR}:/data
+      - ${MODEL_HOST_DIR}:/models:ro
+      - ./config/models.json:/app/config/models.json:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - ${DOCKER_GID:-999}
+    networks:
+      - rs-analysis-net
+    # NPU 设备只挂载给具体模型容器，不挂载给智能体容器。
+
+networks:
+  rs-analysis-net:
+    name: rs-analysis-net

@@ -1,0 +1,20 @@
+{
+  "messageType": "analysis_task",
+  "taskId": "demo-ndvi-001",
+  "messageContent": {
+    "prompt": "基于多光谱影像进行 NDVI 长势分析",
+    "inputs": [
+      {
+        "id": "multispectral",
+        "uri": "/data/input/beidahuang_2025.tif",
+        "role": "optical",
+        "kind": "raster",
+        "bands": {"red": 3, "nir": 4}
+      }
+    ],
+    "parameters": {
+      "low_threshold": 0.2,
+      "high_threshold": 0.5
+    }
+  }
+}

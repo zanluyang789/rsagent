@@ -1,0 +1,155 @@
+[
+  {
+    "taskId": "river-width-center-boundary",
+    "messageContent": {
+      "prompt": "提取下河道水体，分析下最宽处和最窄处，提取下河道中心线、边界线",
+      "inputs": [{"id": "river_optical", "uri": "/data/river/optical.tif", "role": "optical", "kind": "raster"}],
+      "parameters": {"centerline_resolution": 1.0, "width_sample_interval": 5.0}
+    }
+  },
+  {
+    "taskId": "road-centerline",
+    "messageContent": {
+      "prompt": "对这个道路的提取结果shp，提取下道路的中心线",
+      "inputs": [{"id": "road", "uri": "/data/road/road.shp", "role": "road", "kind": "vector"}],
+      "parameters": {"centerline_resolution": 0.5}
+    }
+  },
+  {
+    "taskId": "water-quality-worst-points",
+    "messageContent": {
+      "prompt": "分析下水质，给出最差的位置几个点，生成个点shp",
+      "inputs": [{"id": "multispectral", "uri": "/data/water/multispectral.tif", "role": "multispectral", "kind": "raster"}],
+      "parameters": {"worse_direction": "high", "worst_count": 5, "water_quality_band": 1, "min_separation_pixels": 20, "calibration_model": "regional-v1"}
+    }
+  },
+  {
+    "taskId": "building-mean-height",
+    "messageContent": {
+      "prompt": "提取下介休建筑物，结合lidar数据，计算下介休建筑物的平均高度",
+      "inputs": [
+        {"id": "jiexiu_optical", "uri": "/data/jiexiu/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "jiexiu_ndsm", "uri": "/data/jiexiu/ndsm.tif", "role": "lidar_ndsm", "kind": "raster"}
+      ]
+    }
+  },
+  {
+    "taskId": "forest-max-height",
+    "messageContent": {
+      "prompt": "提取下介休林地，结合lidar数据，计算下林地的最高高度",
+      "inputs": [
+        {"id": "jiexiu_optical", "uri": "/data/jiexiu/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "jiexiu_chm", "uri": "/data/jiexiu/chm.tif", "role": "lidar_chm", "kind": "raster"}
+      ]
+    }
+  },
+  {
+    "taskId": "three-scene-vector-optimize",
+    "messageContent": {
+      "prompt": "提取下介休林地、东营水体、日照房屋，都做下矢量优化",
+      "inputs": [
+        {"id": "jiexiu", "uri": "/data/jiexiu/optical.tif", "role": "介休光学", "kind": "raster"},
+        {"id": "dongying", "uri": "/data/dongying/optical.tif", "role": "东营光学", "kind": "raster"},
+        {"id": "rizhao", "uri": "/data/rizhao/optical.tif", "role": "日照光学", "kind": "raster"}
+      ]
+    }
+  },
+  {
+    "taskId": "forest-canopy-carbon",
+    "messageContent": {
+      "prompt": "林地提取后，结合lidar数据，估算郁闭度、碳储量",
+      "inputs": [
+        {"id": "forest_optical", "uri": "/data/forest/multispectral.tif", "role": "multispectral", "kind": "raster"},
+        {"id": "forest_chm", "uri": "/data/forest/chm.tif", "role": "lidar_chm", "kind": "raster"}
+      ],
+      "parameters": {"canopy_height_threshold": 2.0, "biomass_field": "bio_mg_ha", "biomass_is_density": true, "carbon_fraction": 0.47, "biomass_calibration": "regional-plots-v1"}
+    }
+  },
+  {
+    "taskId": "cropland-steep-slope",
+    "messageContent": {
+      "prompt": "耕地坡度分析（结合 lidar数据），识别陡坡耕地",
+      "inputs": [
+        {"id": "crop_optical", "uri": "/data/crop/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "crop_dtm", "uri": "/data/crop/dtm.tif", "role": "lidar_dtm", "kind": "raster"}
+      ],
+      "parameters": {"slope_thresholds": [15, 25]}
+    }
+  },
+  {
+    "taskId": "forest-lai-biomass",
+    "messageContent": {
+      "prompt": "林地提取后结合 lidar 反演叶面积指数（LAI）、生物量",
+      "inputs": [
+        {"id": "forest_optical", "uri": "/data/forest/multispectral.tif", "role": "multispectral", "kind": "raster"},
+        {"id": "forest_lidar", "uri": "/data/forest/points.laz", "role": "lidar", "kind": "pointcloud"}
+      ],
+      "parameters": {"biomass_calibration": "regional-plots-v1", "lai_calibration": "regional-plots-v1"}
+    }
+  },
+  {
+    "taskId": "crop-height-growth",
+    "messageContent": {
+      "prompt": "农田结合 lidar 估算作物株高、长势分级",
+      "inputs": [
+        {"id": "crop_optical", "uri": "/data/crop/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "crop_chm", "uri": "/data/crop/chm.tif", "role": "lidar_chm", "kind": "raster"}
+      ],
+      "parameters": {"crop_growth_thresholds": [0.5, 1.0], "crop_type": "玉米", "phenology_stage": "拔节期"}
+    }
+  },
+  {
+    "taskId": "vegetation-height-strata",
+    "messageContent": {
+      "prompt": "区分乔木/灌木/草地（基于 lidar 高度分层）",
+      "inputs": [{"id": "chm", "uri": "/data/ecology/chm.tif", "role": "lidar_chm", "kind": "raster"}],
+      "parameters": {"vegetation_height_thresholds": [0.5, 3.0]}
+    }
+  },
+  {
+    "taskId": "dongying-forest-chm",
+    "messageContent": {
+      "prompt": "提取东营林地，结合 lidar 生成 CHM，统计平均树高、最高树高，郁闭度分级出图",
+      "inputs": [
+        {"id": "dongying_optical", "uri": "/data/dongying/optical.tif", "role": "东营光学", "kind": "raster"},
+        {"id": "dongying_dsm", "uri": "/data/dongying/dsm.tif", "role": "lidar_dsm", "kind": "raster"},
+        {"id": "dongying_dtm", "uri": "/data/dongying/dtm.tif", "role": "lidar_dtm", "kind": "raster"}
+      ],
+      "parameters": {"canopy_height_threshold": 2.0, "canopy_closure_thresholds": [0.3, 0.7]}
+    }
+  },
+  {
+    "taskId": "jiexiu-cropland-slope",
+    "messageContent": {
+      "prompt": "提取介休耕地，结合 lidar 坡度分析，按 <15°/15-25°/>25° 三级分类，统计各级面积并出 shp",
+      "inputs": [
+        {"id": "jiexiu_optical", "uri": "/data/jiexiu/optical.tif", "role": "介休光学", "kind": "raster"},
+        {"id": "jiexiu_dtm", "uri": "/data/jiexiu/dtm.tif", "role": "lidar_dtm", "kind": "raster"}
+      ],
+      "parameters": {"slope_thresholds": [15, 25]}
+    }
+  },
+  {
+    "taskId": "flood-affected-buildings",
+    "messageContent": {
+      "prompt": "提取水体，结合 DEM 圈定 50 年一遇淹没范围，叠加建筑物做受影响房屋统计",
+      "inputs": [
+        {"id": "optical", "uri": "/data/flood/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "dem", "uri": "/data/flood/dem.tif", "role": "dem", "kind": "raster"},
+        {"id": "buildings", "uri": "/data/flood/buildings.shp", "role": "building", "kind": "vector"}
+      ],
+      "parameters": {"flood_level_m": 12.5}
+    }
+  },
+  {
+    "taskId": "building-floor-estimation",
+    "messageContent": {
+      "prompt": "提取建筑物，结合 lidar 反演楼层，输出带层数属性的 shp 并统计高层/多层/低层占比",
+      "inputs": [
+        {"id": "optical", "uri": "/data/building/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "ndsm", "uri": "/data/building/ndsm.tif", "role": "lidar_ndsm", "kind": "raster"}
+      ],
+      "parameters": {"floor_height_m": 3.0, "low_max_floors": 3, "mid_max_floors": 6}
+    }
+  }
+]

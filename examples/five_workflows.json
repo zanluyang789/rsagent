@@ -1,0 +1,46 @@
+[
+  {
+    "taskId": "jiexiu-building-size",
+    "messageContent": {
+      "prompt": "提取下介休建筑物，按大、中、小三个尺寸给建筑物分级，写进shp里面，并给出统计结果",
+      "inputs": [{"id": "optical", "uri": "/data/jiexiu/optical.tif", "role": "optical", "kind": "raster"}],
+      "parameters": {"building_size_thresholds": [200, 1000]}
+    }
+  },
+  {
+    "taskId": "roi-building",
+    "messageContent": {
+      "prompt": "文件夹内有待预测的影像和ROI shp数据，提取ROI内的建筑物",
+      "inputs": [
+        {"id": "folder", "uri": "/data/jiexiu/images", "role": "imagery_folder", "kind": "directory"},
+        {"id": "roi", "uri": "/data/jiexiu/roi.shp", "role": "roi", "kind": "vector"}
+      ]
+    }
+  },
+  {
+    "taskId": "dongying-aligned-tiles",
+    "messageContent": {
+      "prompt": "东营的lidar、sar、光学数据对应裁图，1024尺寸，只裁共同重叠区并入库",
+      "inputs": [
+        {"id": "optical", "uri": "/data/dongying/optical.tif", "role": "optical", "kind": "raster"},
+        {"id": "sar", "uri": "/data/dongying/sar.tif", "role": "sar", "kind": "raster"},
+        {"id": "lidar", "uri": "/data/dongying/dsm.tif", "role": "lidar_dsm", "kind": "raster"}
+      ],
+      "parameters": {"tile_size": 1024, "full_tiles_only": true}
+    }
+  },
+  {
+    "taskId": "building-density",
+    "messageContent": {
+      "prompt": "提取下介休建筑物，并调用密度图渲染工具箱，渲染下结果",
+      "inputs": [{"id": "optical", "uri": "/data/jiexiu/optical.tif", "role": "optical", "kind": "raster"}]
+    }
+  },
+  {
+    "taskId": "building-optimize",
+    "messageContent": {
+      "prompt": "提取下介休建筑物，并调用矢量优化工具箱，输出个shp",
+      "inputs": [{"id": "optical", "uri": "/data/jiexiu/optical.tif", "role": "optical", "kind": "raster"}]
+    }
+  }
+]

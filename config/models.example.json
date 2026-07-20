@@ -1,0 +1,257 @@
+{
+  "models": [
+    {
+      "id": "urban-object-service-v1",
+      "title": "城市场景多目标常驻推理服务",
+      "capabilities": [
+        "urban_object_detection",
+        "vehicle_detection",
+        "utility_tower_detection",
+        "wind_turbine_detection"
+      ],
+      "runtime": "docker_service",
+      "image": "registry.example.com/rs/urban-object:v1",
+      "container_name": "rs-urban-object-v1",
+      "docker_command": ["python", "/app/server.py", "--host", "0.0.0.0", "--port", "8080"],
+      "endpoint": "http://rs-urban-object-v1:8080/infer",
+      "healthcheck_url": "http://rs-urban-object-v1:8080/health",
+      "network": "rs-analysis-net",
+      "container_environment": {
+        "MODEL_DIR": "/models/urban-object",
+        "OUTPUT_ROOT": "/data/output"
+      },
+      "startup_timeout_seconds": 180,
+      "restart_policy": "unless-stopped",
+      "pull_policy": "if_not_present",
+      "recreate_on_change": false,
+      "classes": ["lamp_post", "manhole", "building", "car", "utility_tower", "wind_turbine"],
+      "modalities": ["optical"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu", "cuda"],
+      "priority": 100,
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3"
+    },
+    {
+      "id": "building-ascend-service-v1",
+      "title": "建筑物 Ascend NPU 常驻推理服务",
+      "capabilities": ["building_instance_segmentation"],
+      "runtime": "docker_service",
+      "image": "registry.example.com/rs/building-ascend:v1",
+      "container_name": "rs-building-ascend-v1",
+      "docker_command": ["python", "/app/server.py", "--port", "8090"],
+      "docker_args": [
+        "--device=/dev/davinci0",
+        "--device=/dev/davinci_manager",
+        "--device=/dev/devmm_svm"
+      ],
+      "volumes": [
+        "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro"
+      ],
+      "endpoint": "http://rs-building-ascend-v1:8090/infer",
+      "healthcheck_url": "http://rs-building-ascend-v1:8090/health",
+      "network": "rs-analysis-net",
+      "container_environment": {
+        "MODEL_PATH": "/models/building/model.om",
+        "DEVICE_ID": "0"
+      },
+      "platforms": ["aarch64"],
+      "accelerators": ["npu"],
+      "priority": 200,
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3",
+      "metadata": {
+        "vendor": "ascend",
+        "note": "设备节点和驱动目录必须按实际 NPU 型号调整"
+      }
+    },
+    {
+      "id": "lidar-earthwork-job-v1",
+      "title": "LiDAR DEM 与土方一次性容器任务",
+      "capabilities": ["lidar_earthwork"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/lidar-earthwork:v1",
+      "docker_command": [
+        "python",
+        "/app/run_earthwork.py",
+        "--input",
+        "{input:input}",
+        "--output-dir",
+        "{output_dir}"
+      ],
+      "network": "none",
+      "pull_policy": "if_not_present",
+      "modalities": ["lidar"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "raster",
+      "output_globs": ["*.tif", "metrics.json"]
+    },
+    {
+      "id": "external-ship-service-v1",
+      "title": "已由平台管理的船舶推理服务",
+      "capabilities": ["ship_detection", "ship_detection_fusion"],
+      "runtime": "http",
+      "endpoint": "http://ship-service:8080/infer",
+      "modalities": ["optical", "sar"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu", "cuda", "npu"],
+      "output_kind": "vector"
+    },
+    {
+      "id": "multimodal-pdal-tiler-v1",
+      "title": "光学/SAR/LAS-LAZ 对应切片任务",
+      "capabilities": ["multimodal_overlap_tiling"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/multimodal-pdal-tiler:v1",
+      "docker_command": [
+        "python", "/app/tile.py",
+        "--optical", "{input:optical}",
+        "--sar", "{input:sar}",
+        "--lidar", "{input:lidar}",
+        "--tile-size", "{param:tile_size}",
+        "--output-dir", "{output_dir}"
+      ],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "table",
+      "output_media_type": "application/json",
+      "output_globs": ["dataset_manifest.json", "tile_index.gpkg"]
+    },
+    {
+      "id": "building-density-toolbox-v1",
+      "title": "外部建筑密度图渲染工具箱",
+      "capabilities": ["building_density_render"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/building-density:v1",
+      "docker_command": [
+        "python", "/app/render.py",
+        "--input", "{input:input}",
+        "--output-dir", "{output_dir}"
+      ],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "raster",
+      "output_globs": ["*.tif", "*.png", "metrics.json"]
+    },
+    {
+      "id": "building-vector-optimizer-v1",
+      "title": "外部建筑矢量优化工具箱",
+      "capabilities": ["building_vector_optimization", "vector_optimization"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/building-vector-optimize:v1",
+      "docker_command": [
+        "python", "/app/optimize.py",
+        "--input", "{input:input}",
+        "--output-dir", "{output_dir}"
+      ],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3",
+      "output_globs": ["*.gpkg", "*.shp", "metrics.json"]
+    },
+    {
+      "id": "land-feature-segmentation-v1",
+      "title": "林地、水体、耕地解译服务",
+      "capabilities": ["forest_segmentation", "water_body_segmentation", "cultivated_land_segmentation"],
+      "runtime": "http",
+      "endpoint": "http://land-feature-service:8080/infer",
+      "modalities": ["optical", "multispectral"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu", "cuda", "npu"],
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3"
+    },
+    {
+      "id": "water-quality-retrieval-v1",
+      "title": "水质指数/风险反演服务",
+      "capabilities": ["water_quality_retrieval"],
+      "runtime": "http",
+      "endpoint": "http://water-quality-service:8080/infer",
+      "modalities": ["multispectral"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu", "cuda", "npu"],
+      "output_kind": "raster",
+      "output_media_type": "image/tiff; application=geotiff",
+      "metadata": {"require_calibration": true, "note": "需在实际模型中声明指标波段和高值/低值风险方向"}
+    },
+    {
+      "id": "lidar-chm-job-v1",
+      "title": "LiDAR 点云 CHM 生成任务",
+      "capabilities": ["lidar_chm_generation"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/lidar-chm:v1",
+      "docker_command": ["python", "/app/chm.py", "--lidar", "{input:lidar}", "--output-dir", "{output_dir}"],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "raster",
+      "output_media_type": "image/tiff; application=geotiff",
+      "output_globs": ["chm.tif", "metrics.json"]
+    },
+    {
+      "id": "lidar-dem-job-v1",
+      "title": "LiDAR 点云地面 DEM/DTM 生成任务",
+      "capabilities": ["lidar_dem_generation"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/lidar-dem:v1",
+      "docker_command": ["python", "/app/dem.py", "--lidar", "{input:lidar}", "--output-dir", "{output_dir}"],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "raster",
+      "output_media_type": "image/tiff; application=geotiff",
+      "output_globs": ["dtm.tif", "metrics.json"]
+    },
+    {
+      "id": "lidar-zonal-height-job-v1",
+      "title": "LAS/LAZ 矢量分区高度统计任务",
+      "capabilities": ["lidar_zonal_height"],
+      "runtime": "docker_job",
+      "image": "registry.example.com/rs/lidar-zonal-height:v1",
+      "docker_command": [
+        "python", "/app/zonal_height.py",
+        "--polygons", "{input:polygons}",
+        "--lidar", "{input:lidar}",
+        "--statistic", "{param:statistic}",
+        "--field", "{param:field}",
+        "--output-dir", "{output_dir}"
+      ],
+      "network": "none",
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3",
+      "output_globs": ["*.gpkg", "*.shp", "metrics.json"]
+    },
+    {
+      "id": "forest-lai-biomass-v1",
+      "title": "林地 LAI 与生物量区域标定反演服务",
+      "capabilities": ["lai_inversion", "biomass_estimation"],
+      "runtime": "http",
+      "endpoint": "http://forest-inversion-service:8080/infer",
+      "modalities": ["optical", "multispectral", "lidar"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu", "cuda", "npu"],
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3",
+      "metadata": {"require_calibration": true, "note": "必须使用地面样方或区域模型标定 LAI/生物量"}
+    },
+    {
+      "id": "flood-inundation-50y-v1",
+      "title": "50年一遇洪水水动力模型服务",
+      "capabilities": ["flood_inundation_50y"],
+      "runtime": "http",
+      "endpoint": "http://flood-model-service:8080/infer",
+      "modalities": ["dem", "vector"],
+      "platforms": ["x86_64", "aarch64"],
+      "accelerators": ["cpu"],
+      "output_kind": "vector",
+      "output_media_type": "application/geopackage+sqlite3"
+    }
+  ]
+}

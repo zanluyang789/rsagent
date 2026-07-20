@@ -1,0 +1,6 @@
+services:
+  rs-agent:
+    image: ${AGENT_IMAGE:-rs-analysis-agent:0.4.0-arm64}
+    volumes:
+      - ./agent:/app/agent:ro
+      - ./main.py:/app/main.py:ro

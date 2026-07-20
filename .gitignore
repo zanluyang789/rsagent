@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+outputs/
+data/
+models/
+*.egg-info/
+config/models.json
+generated-tools/
+*.log
+*.pid
+*.zip
+*.tar
+*.tar.gz

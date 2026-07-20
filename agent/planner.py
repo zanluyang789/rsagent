@@ -1,0 +1,998 @@
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+from typing import Any
+
+from .config import Settings
+from .models import ModelRegistry
+from .registry import ToolRegistry
+from .schemas import TaskRequest, WorkflowNode, WorkflowPlan
+
+
+class PlanningError(RuntimeError):
+    pass
+
+
+class Planner:
+    def __init__(self, settings: Settings, tools: ToolRegistry, models: ModelRegistry) -> None:
+        self.settings = settings
+        self.tools = tools
+        self.models = models
+
+    def plan(self, task: TaskRequest) -> WorkflowPlan:
+        if task.workflow:
+            plan = WorkflowPlan.model_validate(task.workflow)
+            return self._finalize(task, plan)
+        if self.settings.deepseek_api_key:
+            try:
+                plan = self._plan_with_deepseek(task)
+                return self._finalize(task, plan)
+            except Exception as exc:
+                fallback = self._plan_with_rules(task)
+                fallback.assumptions.append(f"DeepSeek 规划失败，已使用规则规划器：{exc}")
+                return self._finalize(task, fallback)
+        return self._finalize(task, self._plan_with_rules(task))
+
+    def _plan_with_deepseek(self, task: TaskRequest) -> WorkflowPlan:
+        catalog = [
+            {
+                "id": item["id"],
+                "description": item["description"],
+                "parameters": item["parameters"],
+                "requirements": item["requirements"],
+            }
+            for item in self.tools.catalog()
+        ]
+        system = """你是遥感与 GIS 工作流规划器。把用户请求拆成有依赖关系的 DAG，只能使用给定工具。
+输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
+不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
+多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
+如果现有原子工具无法完成某个确定性处理步骤，不得伪造工具名；将需求写入 tool_requests，节点中暂不引用它。tool_requests 只用于缺失的处理算法，不用于替代缺失的解译模型、输入数据或业务参数。工具 id 必须以 generated. 开头。
+JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","tool":"...","depends_on":[],"inputs":{"input":"asset:x"},"arguments":{},"title":"..."}],"missing_requirements":[],"assumptions":[],"tool_requests":[{"id":"generated.xxx","title":"...","description":"...","reason":"现有工具为何不足","input_kinds":["vector"],"output_kinds":["vector"],"parameters":{},"requirements":[],"acceptance_tests":["..."]}]}"""
+        user = json.dumps(
+            {
+                "prompt": task.prompt,
+                "assets": [asset.model_dump(mode="json") for asset in task.inputs],
+                "parameters": task.parameters,
+                "available_tools": catalog,
+                "available_model_capabilities": self.models.capabilities(),
+            },
+            ensure_ascii=False,
+        )
+        payload = json.dumps(
+            {
+                "model": self.settings.deepseek_model,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.settings.deepseek_base_url}/chat/completions",
+            data=payload,
+            method="POST",
+            headers={"Authorization": f"Bearer {self.settings.deepseek_api_key}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=self.settings.planner_timeout_seconds) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        content = body["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
+        return WorkflowPlan.model_validate_json(content)
+
+    def _plan_with_rules(self, task: TaskRequest) -> WorkflowPlan:
+        prompt = task.prompt.lower()
+        assets = {asset.id: asset for asset in task.inputs}
+        vector_ids = [asset.id for asset in task.inputs if asset.kind.value == "vector"]
+        raster_ids = [asset.id for asset in task.inputs if asset.kind.value == "raster"]
+        pointcloud_ids = [asset.id for asset in task.inputs if asset.kind.value == "pointcloud"]
+        directory_ids = [asset.id for asset in task.inputs if asset.kind.value == "directory"]
+        nodes: list[WorkflowNode] = []
+        intents: list[str] = []
+        missing: list[str] = []
+        assumptions: list[str] = []
+
+        def add(tool: str, inputs: dict[str, Any], arguments: dict[str, Any] | None = None, title: str | None = None) -> str:
+            node_id = f"n{len(nodes) + 1}"
+            dependencies = sorted(
+                {
+                    value.split(":", 1)[1].partition("#")[0]
+                    for value in self._walk_values(inputs)
+                    if isinstance(value, str) and value.startswith("node:")
+                }
+            )
+            nodes.append(
+                WorkflowNode(
+                    id=node_id,
+                    tool=tool,
+                    depends_on=dependencies,
+                    inputs=inputs,
+                    arguments=arguments or {},
+                    title=title,
+                )
+            )
+            return node_id
+
+        # 固定 GIS 后处理按“合并→修复→平滑→套合→面积筛选→面积字段→重投影”串联。
+        primary_vector = self._primary_vector(task)
+        current_vector = f"asset:{primary_vector}" if primary_vector else None
+        if "合并" in prompt:
+            intents.append("vector_merge")
+            if len(vector_ids) >= 2:
+                node_id = add("vector_merge", {"inputs": [f"asset:{item}" for item in vector_ids]}, task.parameters, "合并矢量")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("矢量合并至少需要两个矢量输入")
+        if "拓扑" in prompt or "修复" in prompt:
+            intents.append("topology_repair")
+            if current_vector:
+                node_id = add("vector_repair", {"input": current_vector}, task.parameters, "检查并修复几何")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("拓扑检查需要矢量输入")
+        if "平滑" in prompt:
+            intents.append("vector_smoothing")
+            if current_vector:
+                node_id = add("vector_smooth", {"input": current_vector}, task.parameters, "矢量平滑")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("矢量平滑需要矢量输入")
+        if "缓冲区" in prompt and any(word in prompt for word in ("去除", "套", "范围内", "以外")):
+            intents.append("vector_overlay")
+            mask_id = self._mask_vector(task, primary_vector)
+            if current_vector and mask_id:
+                mode = str(task.parameters.get("clip_mode", "select_intersects"))
+                node_id = add("vector_clip", {"input": current_vector, "mask": f"asset:{mask_id}"}, {"mode": mode}, "缓冲区套合")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("缓冲区套合需要目标矢量和缓冲区矢量两个输入")
+        if ("400" in prompt and ("去除" in prompt or "以下" in prompt)) or "最小面积" in prompt:
+            intents.append("area_filter")
+            if current_vector:
+                minimum = float(task.parameters.get("min_area", 400))
+                args = {"min_area": minimum}
+                if task.parameters.get("area_crs"):
+                    args["area_crs"] = task.parameters["area_crs"]
+                node_id = add("vector_filter_area", {"input": current_vector}, args, "按面积筛选")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("面积筛选需要矢量输入")
+        if "面积字段" in prompt or ("面积" in prompt and "字段" in prompt):
+            intents.append("add_area")
+            if current_vector:
+                node_id = add("vector_add_area", {"input": current_vector}, task.parameters, "计算面积字段")
+                current_vector = f"node:{node_id}"
+            else:
+                missing.append("面积字段计算需要矢量输入")
+        if "cgcs2000" in prompt or "坐标系" in prompt or "重投影" in prompt:
+            intents.append("reproject")
+            target = task.parameters.get("target_crs")
+            if not target:
+                missing.append("CGCS2000 3 度带必须提供目标 EPSG/WKT 或中央经线，不能仅凭名称确定分带")
+            elif current_vector:
+                node_id = add("vector_reproject", {"input": current_vector}, {"target_crs": target}, "坐标转换")
+                current_vector = f"node:{node_id}"
+
+        # 已有面状道路成果直接提取中心线，不需要再次调用道路解译模型。
+        if "道路" in prompt and "中心线" in prompt and current_vector:
+            add(
+                "vector_centerline",
+                {"input": current_vector},
+                {
+                    "resolution": task.parameters.get("centerline_resolution"),
+                    "min_branch_length": task.parameters.get("min_branch_length"),
+                    "mode": task.parameters.get("centerline_mode", "network"),
+                    "working_crs": task.parameters.get("working_crs"),
+                    "format": "shp",
+                },
+                "道路面提取中心线",
+            )
+            intents.append("road_centerline")
+
+        # 文件夹影像 + ROI 的建筑提取：先批量裁剪，节点首成果是供模型读取的输出目录。
+        prepared_building_input: str | None = None
+        wants_building_extraction = "建筑" in prompt and any(word in prompt for word in ("提取", "预测", "识别"))
+        if wants_building_extraction and "roi" in prompt:
+            source_id = directory_ids[0] if directory_ids else (raster_ids[0] if raster_ids else None)
+            roi_id = self._aoi_vector(task)
+            if source_id:
+                clip_inputs: dict[str, Any] = {"source": f"asset:{source_id}"}
+                if roi_id:
+                    clip_inputs["roi"] = f"asset:{roi_id}"
+                clip_node = add("raster_clip_to_roi", clip_inputs, task.parameters, "批量裁剪 ROI 内影像")
+                prepared_building_input = f"node:{clip_node}"
+                intents.append("roi_raster_clip")
+            else:
+                missing.append("ROI 建筑提取需要影像文件或影像文件夹")
+
+        # 光学/SAR/LiDAR 共同重叠区的严格对应切片。
+        wants_multimodal_tiles = any(word in prompt for word in ("裁图", "切片", "裁剪")) and "sar" in prompt and "lidar" in prompt and "光学" in prompt
+        if wants_multimodal_tiles:
+            optical_id = self._asset_by_role(task, ("optical", "光学", "航空"), {"raster"})
+            sar_id = self._asset_by_role(task, ("sar", "雷达"), {"raster"})
+            lidar_id = self._asset_by_role(task, ("lidar", "激光", "点云", "dsm", "dem"), {"raster", "pointcloud"})
+            missing_modalities = [name for name, value in (("optical", optical_id), ("sar", sar_id), ("lidar", lidar_id)) if value is None]
+            if missing_modalities:
+                missing.append(f"多源对应切片缺少输入角色：{missing_modalities}；请在资产 role/id 中标明 optical、sar、lidar")
+            else:
+                tile_args = {
+                    "tile_size": int(task.parameters.get("tile_size", 1024)),
+                    "full_tiles_only": bool(task.parameters.get("full_tiles_only", True)),
+                    "resampling": task.parameters.get("resampling", "bilinear"),
+                    "pointcloud_format": task.parameters.get("pointcloud_format", "las"),
+                }
+                tile_inputs = {"optical": f"asset:{optical_id}", "sar": f"asset:{sar_id}", "lidar": f"asset:{lidar_id}"}
+                lidar_is_pointcloud = assets[lidar_id].kind.value == "pointcloud"
+                if lidar_is_pointcloud and "multimodal_overlap_tiling" in set(self.models.capabilities()):
+                    tile_node = add(
+                        "model_inference",
+                        tile_inputs,
+                        {"capability": "multimodal_overlap_tiling", **tile_args},
+                        "调用 PDAL 多源共同重叠区切片容器",
+                    )
+                    assumptions.append("LAS/LAZ 由已注册的 multimodal_overlap_tiling docker_job 处理，Agent 主镜像无需 PDAL")
+                else:
+                    tile_node = add(
+                        "multimodal_overlap_tile",
+                        tile_inputs,
+                        tile_args,
+                        "光学/SAR/LiDAR 共同重叠区对应切片",
+                    )
+                intents.append("multimodal_overlap_tiling")
+                if "入库" in prompt:
+                    add(
+                        "catalog_ingest_manifest",
+                        {"manifest": f"node:{tile_node}#artifact:0"},
+                        {key: value for key, value in task.parameters.items() if key in {"endpoint", "token", "timeout_seconds"}},
+                        "切片成果入库",
+                    )
+                    intents.append("catalog_ingest")
+
+        if "ndvi" in prompt:
+            intents.append("ndvi_growth")
+            if raster_ids:
+                asset = assets[raster_ids[0]]
+                nir = task.parameters.get("nir_band") or asset.bands.get("nir")
+                red = task.parameters.get("red_band") or asset.bands.get("red")
+                if nir and red:
+                    args = {
+                        "nir_band": nir,
+                        "red_band": red,
+                        "low_threshold": task.parameters.get("low_threshold", 0.2),
+                        "high_threshold": task.parameters.get("high_threshold", 0.5),
+                    }
+                    add("raster_ndvi", {"input": f"asset:{raster_ids[0]}"}, args, "NDVI 长势分级")
+                else:
+                    missing.append("NDVI 需要明确近红外和红光波段编号")
+            else:
+                missing.append("NDVI 需要多光谱栅格输入")
+
+        capability_nodes: dict[str, str] = {}
+        for capability in self._capabilities_from_prompt(prompt):
+            intents.append(capability)
+            if capability == "building_instance_segmentation" and prepared_building_input:
+                compatible_refs = [prepared_building_input]
+            elif capability in {"building_instance_segmentation", "forest_segmentation", "water_body_segmentation"}:
+                preferred = self._segmentation_asset(task, capability)
+                compatible_refs = [f"asset:{preferred}"] if preferred else []
+            elif capability in {"lai_inversion", "biomass_estimation"}:
+                compatible_refs = [f"asset:{item}" for item in [*raster_ids, *pointcloud_ids]]
+            elif capability == "roof_plane_extraction":
+                compatible_refs = [f"asset:{item}" for item in [*raster_ids, *pointcloud_ids]]
+            elif capability.startswith("lidar_"):
+                compatible_refs = [f"asset:{item}" for item in pointcloud_ids]
+            else:
+                compatible_refs = [f"asset:{item}" for item in raster_ids]
+            if compatible_refs:
+                model_inputs: dict[str, Any] = {"input": compatible_refs[0]}
+                if len(compatible_refs) > 1:
+                    model_inputs["inputs"] = compatible_refs
+                if capability in {"lai_inversion", "biomass_estimation"}:
+                    optical_id = self._asset_by_role(task, ("optical", "光学", "multispectral", "多光谱"), {"raster"})
+                    lidar_id = self._asset_by_role(task, ("lidar", "点云", "激光", "chm", "ndsm"), {"raster", "pointcloud"})
+                    if optical_id:
+                        model_inputs["optical"] = f"asset:{optical_id}"
+                    if lidar_id:
+                        model_inputs["lidar"] = f"asset:{lidar_id}"
+                    forest_mask = capability_nodes.get("forest_segmentation")
+                    if forest_mask:
+                        model_inputs["forest"] = f"node:{forest_mask}"
+                node_id = add(
+                    "model_inference",
+                    model_inputs,
+                    {"capability": capability, **task.parameters},
+                    f"模型推理：{capability}",
+                )
+                capability_nodes[capability] = node_id
+            else:
+                missing.append(f"{capability} 缺少适用的输入数据")
+
+        wants_count = any(word in prompt for word in ("数量", "总数", "统计"))
+        detection_caps = {
+            "wind_turbine_detection",
+            "utility_tower_detection",
+            "urban_object_detection",
+            "building_instance_segmentation",
+            "vehicle_detection",
+            "ship_detection",
+            "ship_detection_fusion",
+        }
+        if wants_count:
+            for capability, node_id in capability_nodes.items():
+                if capability in detection_caps:
+                    add("summarize_inference", {"input": f"node:{node_id}"}, task.parameters, f"统计：{capability}")
+
+        building_node = capability_nodes.get("building_instance_segmentation")
+        if building_node:
+            building_result = f"node:{building_node}"
+            wants_building_size = any(word in prompt for word in ("大、中、小", "大中小", "三个尺寸", "尺寸分级"))
+            if wants_building_size:
+                thresholds = task.parameters.get("building_size_thresholds") or task.parameters.get("size_thresholds") or []
+                small_max = task.parameters.get("building_small_max_area", task.parameters.get("small_max", thresholds[0] if len(thresholds) > 0 else None))
+                medium_max = task.parameters.get("building_medium_max_area", task.parameters.get("medium_max", thresholds[1] if len(thresholds) > 1 else None))
+                if small_max is None or medium_max is None:
+                    missing.append(
+                        "建筑物大中小分级需要面积阈值 building_small_max_area、building_medium_max_area（平方米）；"
+                        "智能体不会自行猜测业务分级标准"
+                    )
+                else:
+                    classify_node = add(
+                        "vector_size_classify",
+                        {"input": building_result},
+                        {
+                            "measure": "area",
+                            "small_max": small_max,
+                            "medium_max": medium_max,
+                            "field": "size_cls",
+                            "value_field": "area_m2",
+                            "measure_crs": task.parameters.get("area_crs"),
+                            "format": "shp",
+                        },
+                        "建筑物面积大中小分级并输出 Shapefile",
+                    )
+                    building_result = f"node:{classify_node}"
+                    add("vector_stats", {"input": building_result}, {"group_by": "size_cls", "area_crs": task.parameters.get("area_crs")}, "建筑物分级统计")
+                    intents.append("building_size_classification")
+
+            if "密度图" in prompt or "密度渲染" in prompt:
+                if "building_density_render" in set(self.models.capabilities()):
+                    add(
+                        "model_inference",
+                        {"input": building_result},
+                        {"capability": "building_density_render", **task.parameters},
+                        "调用建筑密度图渲染工具箱",
+                    )
+                    intents.append("building_density_render_toolbox")
+                elif task.parameters.get("require_external_toolbox"):
+                    missing.append("尚未注册外部建筑密度图工具箱能力 building_density_render")
+                else:
+                    add("vector_density_render", {"input": building_result}, task.parameters, "内置建筑密度图渲染")
+                    assumptions.append("未注册外部密度图工具箱，已使用内置高斯核密度渲染工具")
+                    intents.append("building_density_render_builtin")
+
+            wants_vector_optimization = "矢量优化" in prompt or ("优化工具箱" in prompt and "矢量" in prompt)
+            if wants_vector_optimization:
+                if "building_vector_optimization" in set(self.models.capabilities()):
+                    optimize_node = add(
+                        "model_inference",
+                        {"input": building_result},
+                        {"capability": "building_vector_optimization", **task.parameters},
+                        "调用建筑矢量优化工具箱",
+                    )
+                    building_result = f"node:{optimize_node}"
+                    intents.append("building_vector_optimization_toolbox")
+                elif task.parameters.get("require_external_toolbox"):
+                    missing.append("尚未注册外部建筑矢量优化工具箱能力 building_vector_optimization")
+                else:
+                    repair_node = add("vector_repair", {"input": building_result}, task.parameters, "建筑矢量几何修复")
+                    smooth_node = add("vector_smooth", {"input": f"node:{repair_node}"}, task.parameters, "建筑轮廓平滑优化")
+                    building_result = f"node:{smooth_node}"
+                    assumptions.append("未注册外部矢量优化工具箱，已使用内置几何修复和轮廓平滑工具")
+                    intents.append("building_vector_optimization_builtin")
+                add("vector_export", {"input": building_result}, {"format": "shp"}, "输出优化后的建筑物 Shapefile")
+            elif "shp" in prompt and not wants_building_size:
+                add("vector_export", {"input": building_result}, {"format": "shp"}, "输出建筑物 Shapefile")
+
+        # 河道水体解译后串联中心线、宽度和边界线。
+        water_node = capability_nodes.get("water_body_segmentation")
+        if water_node and any(word in prompt for word in ("河道", "河流")):
+            water_result = f"node:{water_node}"
+            centerline_node: str | None = None
+            if "中心线" in prompt or any(word in prompt for word in ("最宽", "最窄", "宽度")):
+                centerline_node = add(
+                    "vector_centerline",
+                    {"input": water_result},
+                    {
+                        "resolution": task.parameters.get("centerline_resolution"),
+                        "min_branch_length": task.parameters.get("min_branch_length"),
+                        "mode": task.parameters.get("centerline_mode", "network"),
+                        "working_crs": task.parameters.get("working_crs"),
+                        "format": "shp",
+                    },
+                    "河道中心线提取",
+                )
+                intents.append("river_centerline")
+            if any(word in prompt for word in ("最宽", "最窄", "宽度")) and centerline_node:
+                add(
+                    "vector_width_analysis",
+                    {"polygons": water_result, "centerline": f"node:{centerline_node}"},
+                    {
+                        "sample_interval": task.parameters.get("width_sample_interval"),
+                        "trim_fraction": task.parameters.get("width_trim_fraction", 0.03),
+                        "working_crs": task.parameters.get("working_crs"),
+                        "format": "shp",
+                    },
+                    "河道最宽最窄及位置分析",
+                )
+                intents.append("river_width_analysis")
+            if "边界线" in prompt or "边界" in prompt:
+                add("vector_boundary_lines", {"input": water_result}, {"format": "shp"}, "河道边界线提取")
+                intents.append("river_boundary")
+
+        # 水质模型输出风险/指数栅格后，按明确的优劣方向选取相互分离的最差位置点。
+        water_quality_node = capability_nodes.get("water_quality_retrieval")
+        if water_quality_node and "最差" in prompt:
+            direction = task.parameters.get("worse_direction") or task.parameters.get("water_quality_worse_direction")
+            if direction not in {"high", "low"}:
+                missing.append("水质最差点提取需要 worse_direction=high 或 low，明确指标是高值更差还是低值更差")
+            else:
+                add(
+                    "raster_extreme_points",
+                    {"input": f"node:{water_quality_node}"},
+                    {
+                        "worse_direction": direction,
+                        "count": int(task.parameters.get("worst_count", 5)),
+                        "band": int(task.parameters.get("water_quality_band", 1)),
+                        "min_separation_pixels": float(task.parameters.get("min_separation_pixels", 10)),
+                        "format": "shp",
+                    },
+                    "水质最差位置点 Shapefile",
+                )
+                intents.append("water_quality_worst_points")
+
+        chm_ref_cache: str | None = None
+        dem_ref_cache: str | None = None
+
+        def prepare_chm() -> str | None:
+            nonlocal chm_ref_cache
+            if chm_ref_cache:
+                return chm_ref_cache
+            height_id = self._asset_by_role(task, ("chm", "ndsm", "canopy_height", "冠层高度", "归一化高度"), {"raster"})
+            if height_id:
+                chm_ref_cache = f"asset:{height_id}"
+                return chm_ref_cache
+            dsm_id = self._asset_by_role(task, ("dsm", "surface", "表面模型"), {"raster"})
+            dtm_id = self._asset_by_role(task, ("dtm", "ground", "terrain", "地面", "地形"), {"raster"})
+            if dsm_id and dtm_id and dsm_id != dtm_id:
+                node_id = add(
+                    "raster_surface_difference",
+                    {"surface": f"asset:{dsm_id}", "ground": f"asset:{dtm_id}"},
+                    {"minimum_height": task.parameters.get("minimum_height", 0), "filename": "chm.tif"},
+                    "DSM-DTM 生成 CHM/nDSM",
+                )
+                chm_ref_cache = f"node:{node_id}"
+                return chm_ref_cache
+            pointcloud_id = self._asset_by_role(task, ("lidar", "pointcloud", "点云", "激光"), {"pointcloud"})
+            if pointcloud_id and "lidar_chm_generation" in set(self.models.capabilities()):
+                node_id = add(
+                    "model_inference",
+                    {"input": f"asset:{pointcloud_id}", "lidar": f"asset:{pointcloud_id}"},
+                    {"capability": "lidar_chm_generation", **task.parameters},
+                    "调用 LiDAR 点云 CHM 生成容器",
+                )
+                chm_ref_cache = f"node:{node_id}"
+                return chm_ref_cache
+            missing.append("该任务需要 CHM/nDSM；请上传 CHM，或提供同基准 DSM+DTM，或注册 lidar_chm_generation 点云容器")
+            return None
+
+        def prepare_dem() -> str | None:
+            nonlocal dem_ref_cache
+            if dem_ref_cache:
+                return dem_ref_cache
+            dem_id = self._asset_by_role(task, ("dtm", "dem", "ground", "terrain", "地面", "地形"), {"raster"})
+            if dem_id:
+                dem_ref_cache = f"asset:{dem_id}"
+                return dem_ref_cache
+            pointcloud_id = self._asset_by_role(task, ("lidar", "pointcloud", "点云", "激光"), {"pointcloud"})
+            if pointcloud_id and "lidar_dem_generation" in set(self.models.capabilities()):
+                node_id = add(
+                    "model_inference",
+                    {"input": f"asset:{pointcloud_id}", "lidar": f"asset:{pointcloud_id}"},
+                    {"capability": "lidar_dem_generation", **task.parameters},
+                    "调用 LiDAR 点云 DEM/DTM 生成容器",
+                )
+                dem_ref_cache = f"node:{node_id}"
+                return dem_ref_cache
+            missing.append("该任务需要地面 DEM/DTM；请上传 DEM/DTM，或注册 lidar_dem_generation 点云容器")
+            return None
+
+        def add_lidar_height(target_ref: str, label: str, statistic: str, field: str) -> str | None:
+            lidar_id = self._asset_by_role(
+                task,
+                ("ndsm", "chm", "dsm", "height", "冠层高度", "归一化高度", "表面模型"),
+                {"raster"},
+            )
+            if lidar_id is None:
+                lidar_id = self._asset_by_role(task, ("lidar", "laser", "pointcloud", "点云", "激光"), {"pointcloud"})
+            if lidar_id is None:
+                missing.append(f"{label}高度分析需要 LiDAR 点云或 nDSM/CHM/DSM 栅格输入，并在资产 role/id 中标明 lidar")
+                return None
+            lidar_asset = assets[lidar_id]
+            if lidar_asset.kind.value == "pointcloud":
+                if "lidar_zonal_height" not in set(self.models.capabilities()):
+                    missing.append(
+                        f"{label}使用 LAS/LAZ 统计高度需要注册 lidar_zonal_height docker_job；"
+                        "该容器应接收 polygons、lidar 并输出带高度字段的矢量"
+                    )
+                    return None
+                node_id = add(
+                    "model_inference",
+                    {"polygons": target_ref, "lidar": f"asset:{lidar_id}"},
+                    {"capability": "lidar_zonal_height", "statistic": statistic, "field": field, **task.parameters},
+                    f"LiDAR 点云分区统计：{label}{'平均' if statistic == 'mean' else '最高'}高度",
+                )
+                return f"node:{node_id}"
+            ground_id = self._asset_by_role(task, ("dtm", "ground", "terrain", "地面", "地形"), {"raster"})
+            descriptor = f"{lidar_asset.id} {lidar_asset.role}".lower()
+            input_is_height = bool(task.parameters.get("lidar_is_normalized")) or any(
+                word in descriptor for word in ("ndsm", "chm", "height", "高度", "归一")
+            )
+            if not input_is_height and ground_id is None:
+                missing.append(f"{label}高度不能直接用 DSM 海拔计算；请提供 DTM，或声明 lidar_is_normalized=true 表示输入为 nDSM/CHM")
+                return None
+            height_inputs: dict[str, Any] = {"polygons": target_ref, "surface": f"asset:{lidar_id}"}
+            if ground_id:
+                height_inputs["ground"] = f"asset:{ground_id}"
+            node_id = add(
+                "vector_surface_height_stats",
+                height_inputs,
+                {
+                    "statistic": statistic,
+                    "field": field,
+                    "input_is_height": input_is_height,
+                    "minimum_height": task.parameters.get("minimum_height", 0),
+                    "format": "shp",
+                },
+                f"{label}{'平均' if statistic == 'mean' else '最高'}高度统计",
+            )
+            return f"node:{node_id}"
+
+        building_height_result: str | None = None
+        if building_node and "lidar" in prompt and any(word in prompt for word in ("高度", "楼层", "层数")):
+            building_height_result = add_lidar_height(f"node:{building_node}", "建筑物", "mean", "avg_h_m")
+            intents.append("building_lidar_mean_height")
+        if building_node and any(word in prompt for word in ("楼层", "层数")):
+            required_floor_parameters = ("floor_height_m", "low_max_floors", "mid_max_floors")
+            absent = [key for key in required_floor_parameters if task.parameters.get(key) is None]
+            if absent:
+                missing.append(f"楼层反演需要业务参数 {absent}；智能体不会自行猜测层高和高/多/低层标准")
+            elif building_height_result:
+                add(
+                    "building_floor_estimate",
+                    {"input": building_height_result},
+                    {
+                        "height_field": "avg_h_m",
+                        "floor_height_m": task.parameters["floor_height_m"],
+                        "low_max_floors": task.parameters["low_max_floors"],
+                        "mid_max_floors": task.parameters["mid_max_floors"],
+                        "format": "shp",
+                    },
+                    "建筑楼层反演及高层/多层/低层占比",
+                )
+                intents.append("building_floor_estimation")
+
+        forest_node = capability_nodes.get("forest_segmentation")
+        if forest_node and "lidar" in prompt and any(word in prompt for word in ("最高", "高度")) and not any(
+            word in prompt for word in ("郁闭度", "chm", "平均树高")
+        ):
+            add_lidar_height(f"node:{forest_node}", "林地", "max", "max_h_m")
+            intents.append("forest_lidar_max_height")
+
+        if forest_node and any(word in prompt for word in ("郁闭度", "平均树高", "最高树高", "chm")):
+            canopy_threshold = task.parameters.get("canopy_height_threshold")
+            closure_thresholds = task.parameters.get("canopy_closure_thresholds")
+            if "郁闭度" in prompt and canopy_threshold is None:
+                missing.append("郁闭度估算需要 canopy_height_threshold（计入冠层的最低高度，米）")
+            if "郁闭度" in prompt and "分级" in prompt and closure_thresholds is None:
+                missing.append("郁闭度分级需要 canopy_closure_thresholds=[低等级上限, 中等级上限]")
+            chm_ref = prepare_chm()
+            if chm_ref and canopy_threshold is not None:
+                arguments = {
+                    "cover_height_threshold": canopy_threshold,
+                    "classification_metric": "closure",
+                    "format": "shp",
+                }
+                if closure_thresholds is not None:
+                    arguments["class_thresholds"] = closure_thresholds
+                    arguments["class_labels"] = task.parameters.get("canopy_closure_labels", ["低郁闭", "中郁闭", "高郁闭"])
+                    arguments["class_field"] = "close_cls"
+                add(
+                    "vegetation_zonal_metrics",
+                    {"polygons": f"node:{forest_node}", "height": chm_ref},
+                    arguments,
+                    "林地平均/最高树高与郁闭度分级",
+                )
+                intents.append("forest_canopy_structure")
+
+        biomass_node = capability_nodes.get("biomass_estimation")
+        if biomass_node:
+            add("summarize_inference", {"input": f"node:{biomass_node}"}, task.parameters, "林地生物量反演统计")
+            if "碳储量" in prompt:
+                biomass_field = task.parameters.get("biomass_field")
+                if not biomass_field:
+                    missing.append("碳储量计算需要 biomass_field，并明确该字段是 Mg/ha 密度还是单图斑总量")
+                else:
+                    add(
+                        "forest_carbon_stock",
+                        {"input": f"node:{biomass_node}"},
+                        {
+                            "biomass_field": biomass_field,
+                            "biomass_is_density": task.parameters.get("biomass_is_density", True),
+                            "carbon_fraction": task.parameters.get("carbon_fraction", 0.47),
+                            "area_crs": task.parameters.get("area_crs"),
+                            "format": "shp",
+                        },
+                        "林地碳储量估算",
+                    )
+                    intents.append("forest_carbon_stock")
+
+        lai_node = capability_nodes.get("lai_inversion")
+        if lai_node:
+            add("summarize_inference", {"input": f"node:{lai_node}"}, task.parameters, "叶面积指数 LAI 反演统计")
+
+        if all(word in prompt for word in ("乔木", "灌木", "草地")):
+            thresholds = task.parameters.get("vegetation_height_thresholds") or task.parameters.get("height_thresholds")
+            if thresholds is None:
+                missing.append("乔木/灌木/草地高度分层需要 vegetation_height_thresholds=[草地上限, 灌木上限]（米）")
+            chm_ref = prepare_chm()
+            if thresholds is not None and chm_ref:
+                add(
+                    "raster_height_strata",
+                    {"input": chm_ref},
+                    {
+                        "height_thresholds": thresholds,
+                        "class_labels": task.parameters.get("vegetation_class_labels", ["草地", "灌木", "乔木"]),
+                        "format": "shp",
+                    },
+                    "基于 LiDAR 高度的乔木/灌木/草地分层",
+                )
+                intents.append("vegetation_height_strata")
+
+        # 林地、水体使用通用矢量优化 capability；未注册时回退到内置修复和平滑。
+        if "矢量优化" in prompt:
+            for capability, label in (("forest_segmentation", "林地"), ("water_body_segmentation", "水体")):
+                source_node = capability_nodes.get(capability)
+                if not source_node:
+                    continue
+                result_ref = f"node:{source_node}"
+                if "vector_optimization" in set(self.models.capabilities()):
+                    optimized = add(
+                        "model_inference",
+                        {"input": result_ref},
+                        {"capability": "vector_optimization", **task.parameters},
+                        f"调用{label}矢量优化工具箱",
+                    )
+                    result_ref = f"node:{optimized}"
+                elif task.parameters.get("require_external_toolbox"):
+                    missing.append(f"尚未注册通用矢量优化工具箱能力 vector_optimization，无法优化{label}")
+                    continue
+                else:
+                    repaired = add("vector_repair", {"input": result_ref}, task.parameters, f"{label}几何修复")
+                    smoothed = add("vector_smooth", {"input": f"node:{repaired}"}, task.parameters, f"{label}边界平滑优化")
+                    result_ref = f"node:{smoothed}"
+                    assumptions.append(f"未注册外部矢量优化工具箱，{label}使用内置几何修复和边界平滑")
+                add("vector_export", {"input": result_ref}, {"format": "shp"}, f"输出优化后的{label} Shapefile")
+                intents.append(f"{capability}_vector_optimization")
+
+        ship_node = capability_nodes.get("ship_detection_fusion") or capability_nodes.get("ship_detection")
+        if ship_node and any(word in prompt for word in ("大、中、小", "大中小", "分类统计")):
+            if task.parameters.get("small_max") is None or task.parameters.get("medium_max") is None:
+                missing.append("船只大中小分类需要 small_max、medium_max 尺寸阈值和统一的船长口径")
+            else:
+                add(
+                    "vector_size_classify",
+                    {"input": f"node:{ship_node}"},
+                    {
+                        "measure": task.parameters.get("size_measure", "major_axis"),
+                        "small_max": task.parameters["small_max"],
+                        "medium_max": task.parameters["medium_max"],
+                    },
+                    "船只大中小分类",
+                )
+
+        cultivated_node = capability_nodes.get("cultivated_land_segmentation")
+        if cultivated_node and ("面积" in prompt or "占比" in prompt):
+            aoi_id = self._aoi_vector(task)
+            if "占比" in prompt and aoi_id:
+                add("vector_area_ratio", {"target": f"node:{cultivated_node}", "aoi": f"asset:{aoi_id}"}, task.parameters, "耕地面积与占比")
+            else:
+                add("summarize_inference", {"input": f"node:{cultivated_node}"}, task.parameters, "耕地面积统计")
+                if "占比" in prompt and not aoi_id:
+                    missing.append("耕地占比需要明确统计范围 AOI，或在参数中提供总面积")
+
+        if cultivated_node and "坡度" in prompt:
+            slope_thresholds = task.parameters.get("slope_thresholds")
+            if slope_thresholds is None and "15" in prompt and "25" in prompt:
+                slope_thresholds = [15, 25]
+            if slope_thresholds is None:
+                missing.append("陡坡耕地识别需要 slope_thresholds=[一级上限角度, 二级上限角度]；例如 [15, 25]")
+            dem_ref = prepare_dem()
+            if slope_thresholds is not None and dem_ref:
+                add(
+                    "cropland_slope_classify",
+                    {"cropland": f"node:{cultivated_node}", "dem": dem_ref},
+                    {
+                        "slope_thresholds": slope_thresholds,
+                        "class_labels": task.parameters.get("slope_class_labels"),
+                        "area_crs": task.parameters.get("area_crs"),
+                        "format": "shp",
+                    },
+                    "耕地坡度三级分类、面积统计及 Shapefile",
+                )
+                intents.append("cropland_slope_classification")
+
+        if cultivated_node and "lidar" in prompt and any(word in prompt for word in ("株高", "长势")):
+            growth_thresholds = task.parameters.get("crop_growth_thresholds")
+            if "长势" in prompt and growth_thresholds is None:
+                missing.append("基于株高的作物长势分级需要 crop_growth_thresholds=[差/一般阈值, 一般/良好阈值]，并说明作物类型和物候期")
+            chm_ref = prepare_chm()
+            if chm_ref and ("长势" not in prompt or growth_thresholds is not None):
+                arguments = {
+                    "cover_height_threshold": task.parameters.get("crop_min_height", 0.05),
+                    "classification_metric": "mean_height",
+                    "format": "shp",
+                }
+                if growth_thresholds is not None:
+                    arguments["class_thresholds"] = growth_thresholds
+                    arguments["class_labels"] = task.parameters.get("crop_growth_labels", ["长势较差", "长势一般", "长势良好"])
+                    arguments["class_field"] = "growth_cls"
+                add(
+                    "vegetation_zonal_metrics",
+                    {"polygons": f"node:{cultivated_node}", "height": chm_ref},
+                    arguments,
+                    "农田作物株高与长势分级",
+                )
+                intents.append("crop_height_growth")
+
+        if "50年一遇" in prompt or "50 年一遇" in prompt:
+            dem_ref = prepare_dem()
+            water_ref = f"node:{water_node}" if water_node else None
+            if water_ref is None:
+                water_asset_id = self._asset_by_role(task, ("water", "river", "水体", "河道"), {"vector"})
+                water_ref = f"asset:{water_asset_id}" if water_asset_id else None
+            inundation_ref: str | None = None
+            if not water_ref:
+                missing.append("50年一遇淹没分析需要现状水体矢量作为连通种子")
+            elif dem_ref and "flood_inundation_50y" in set(self.models.capabilities()):
+                flood_node = add(
+                    "model_inference",
+                    {"dem": dem_ref, "water": water_ref},
+                    {"capability": "flood_inundation_50y", **task.parameters},
+                    "调用50年一遇洪水水动力模型",
+                )
+                inundation_ref = f"node:{flood_node}"
+            elif dem_ref:
+                flood_level = task.parameters.get("flood_level_m")
+                if flood_level is None:
+                    missing.append("DEM 不能独立推出50年一遇水位；请提供 flood_level_m，或注册 flood_inundation_50y 水文/水动力模型")
+                else:
+                    flood_node = add(
+                        "dem_connected_inundation",
+                        {"dem": dem_ref, "water": water_ref},
+                        {"flood_level_m": flood_level, "area_crs": task.parameters.get("area_crs"), "format": "shp"},
+                        "给定50年一遇水位的DEM连通淹没范围",
+                    )
+                    inundation_ref = f"node:{flood_node}"
+                    assumptions.append("未注册二维水动力模型，淹没范围采用给定洪水位下的 DEM 静态连通近似")
+            if inundation_ref and any(word in prompt for word in ("建筑", "房屋")):
+                building_ref = f"node:{building_node}" if building_node else None
+                if building_ref is None:
+                    building_asset_id = self._asset_by_role(task, ("building", "house", "建筑", "房屋"), {"vector"})
+                    building_ref = f"asset:{building_asset_id}" if building_asset_id else None
+                if not building_ref:
+                    missing.append("受影响房屋统计需要建筑物矢量，或明确要求并提供影像用于建筑提取")
+                else:
+                    affected = add(
+                        "vector_clip",
+                        {"input": building_ref, "mask": inundation_ref},
+                        {"mode": "select_intersects"},
+                        "淹没范围内受影响建筑物",
+                    )
+                    add("vector_stats", {"input": f"node:{affected}"}, task.parameters, "受影响房屋数量与面积统计")
+                    intents.append("flood_affected_buildings")
+
+        vehicle_node = capability_nodes.get("vehicle_detection")
+        if vehicle_node and "停车" in prompt:
+            aoi_id = self._aoi_vector(task)
+            capacity_field = task.parameters.get("capacity_field")
+            total_capacity = task.parameters.get("total_capacity")
+            if not aoi_id:
+                missing.append("停车场利用率需要停车场 AOI 矢量")
+            elif capacity_field is None and total_capacity is None:
+                missing.append("停车场利用率需要 capacity_field 或 total_capacity；仅有汽车数量无法得到利用率")
+            else:
+                args = {"capacity_field": capacity_field, "total_capacity": total_capacity}
+                add("vector_count_within", {"detections": f"node:{vehicle_node}", "areas": f"asset:{aoi_id}"}, args, "停车场汽车数量与利用率")
+
+        height_node = capability_nodes.get("lidar_building_height")
+        if height_node and ("体量" in prompt or "高度" in prompt):
+            add("building_volume", {"input": f"node:{height_node}"}, task.parameters, "建筑高度与体量统计")
+
+        roof_node = capability_nodes.get("roof_plane_extraction")
+        if roof_node and ("光伏" in prompt or "屋顶可利用" in prompt):
+            pv_args = {
+                "slope_field": task.parameters.get("slope_field", "slope_deg"),
+                "aspect_field": task.parameters.get("aspect_field", "aspect_deg"),
+                "shadow_fraction_field": task.parameters.get("shadow_fraction_field", "shadow_fraction"),
+                "max_slope": task.parameters.get("max_slope", 30),
+                "module_power_kw_m2": task.parameters.get("module_power_kw_m2", 0.2),
+            }
+            for key in ("specific_yield_kwh_per_kw", "annual_irradiation_kwh_m2", "performance_ratio", "area_crs"):
+                if key in task.parameters:
+                    pv_args[key] = task.parameters[key]
+            add("pv_potential", {"input": f"node:{roof_node}"}, pv_args, "屋顶光伏潜力评估")
+            if any(word in prompt for word in ("一年", "年发电量", "年度发电")) and not (
+                task.parameters.get("specific_yield_kwh_per_kw") or task.parameters.get("annual_irradiation_kwh_m2")
+            ):
+                missing.append("年度光伏发电量需要年辐照量或单位装机年发电量；200 W/m² 只能确定装机容量")
+
+        hotspot_node = capability_nodes.get("thermal_hotspot_detection")
+        if hotspot_node and ("10km" in prompt.replace(" ", "") or "10公里" in prompt):
+            buffer_node = add("vector_buffer", {"input": f"node:{hotspot_node}"}, {"distance": 10_000}, "火点 10 km 缓冲区")
+            for vector_id in vector_ids:
+                add("vector_clip", {"input": f"asset:{vector_id}", "mask": f"node:{buffer_node}"}, {"mode": "clip"}, f"提取缓冲区内：{vector_id}")
+
+        if "水质" in prompt and not task.parameters.get("calibration_model"):
+            assumptions.append("未提供现场采样校准模型时，水质结果只能作为遥感相对分级或风险筛查，不能解释为精确浓度")
+        if "海岸线" in prompt and any(word in prompt for word in ("变化", "退缩", "侵蚀")):
+            assumptions.append("岸线变化结果应报告影像配准、潮位差和岸线提取误差，并在风险分级中传播不确定性")
+        if "生物量" in prompt and not task.parameters.get("biomass_calibration"):
+            assumptions.append("生物量估算需要地面样方或区域标定模型；缺少标定时仅输出相对等级")
+        if any(word in prompt for word in ("土方", "填方", "挖方")) and not (
+            task.parameters.get("reference_surface") or task.parameters.get("reference_method") or len(pointcloud_ids) + len(raster_ids) >= 2
+        ):
+            missing.append("土方量计算需要基准/设计表面，或明确从堆体边界拟合基底的方法")
+
+        if not nodes and not missing:
+            missing.append("规则规划器无法确定工作流；请配置 DEEPSEEK_API_KEY、传入显式 workflow，或注册相应模型能力")
+        return WorkflowPlan(
+            name="遥感智能分析工作流",
+            summary=task.prompt,
+            intents=list(dict.fromkeys(intents)),
+            nodes=nodes,
+            missing_requirements=list(dict.fromkeys(missing)),
+            assumptions=list(dict.fromkeys(assumptions)),
+        )
+
+    def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
+        self._validate_tools(plan)
+        unique_requests = {}
+        for request in plan.tool_requests:
+            if not self.tools.contains(request.id):
+                unique_requests[request.id] = request
+        plan.tool_requests = list(unique_requests.values())
+        registered_capabilities = set(self.models.capabilities())
+        for node in plan.nodes:
+            if node.tool == "model_inference":
+                capability = str(node.arguments.get("capability", ""))
+                if not capability:
+                    plan.missing_requirements.append(f"节点 {node.id} 未指定模型 capability")
+                elif capability not in registered_capabilities:
+                    plan.missing_requirements.append(f"尚未注册模型能力：{capability}")
+            elif node.tool == "raster_ndvi":
+                if not node.arguments.get("nir_band") or not node.arguments.get("red_band"):
+                    plan.missing_requirements.append("NDVI 节点缺少 nir_band 或 red_band")
+            elif node.tool == "vector_reproject" and not node.arguments.get("target_crs"):
+                plan.missing_requirements.append("坐标转换节点缺少 target_crs")
+            elif node.tool == "vector_size_classify" and (
+                node.arguments.get("small_max") is None or node.arguments.get("medium_max") is None
+            ):
+                plan.missing_requirements.append("尺寸分类节点缺少 small_max 或 medium_max")
+        plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
+        plan.assumptions = list(dict.fromkeys(plan.assumptions))
+        return plan
+
+    @staticmethod
+    def _primary_vector(task: TaskRequest) -> str | None:
+        vectors = [asset for asset in task.inputs if asset.kind.value == "vector"]
+        preferred = [
+            asset
+            for asset in vectors
+            if not any(word in asset.role.lower() for word in ("buffer", "mask", "aoi", "boundary", "缓冲", "范围"))
+        ]
+        return (preferred or vectors)[0].id if vectors else None
+
+    @staticmethod
+    def _mask_vector(task: TaskRequest, primary_id: str | None) -> str | None:
+        vectors = [asset for asset in task.inputs if asset.kind.value == "vector" and asset.id != primary_id]
+        preferred = [
+            asset
+            for asset in vectors
+            if any(word in f"{asset.id} {asset.role}".lower() for word in ("buffer", "mask", "aoi", "boundary", "缓冲", "范围"))
+        ]
+        return (preferred or vectors)[0].id if vectors else None
+
+    @staticmethod
+    def _aoi_vector(task: TaskRequest) -> str | None:
+        vectors = [asset for asset in task.inputs if asset.kind.value == "vector"]
+        preferred = [
+            asset
+            for asset in vectors
+            if any(word in f"{asset.id} {asset.role}".lower() for word in ("aoi", "boundary", "parking", "mask", "范围", "停车"))
+        ]
+        return (preferred or vectors)[0].id if vectors else None
+
+    @staticmethod
+    def _asset_by_role(task: TaskRequest, keywords: tuple[str, ...], kinds: set[str] | None = None) -> str | None:
+        candidates = [asset for asset in task.inputs if not kinds or asset.kind.value in kinds]
+        preferred = [
+            asset
+            for asset in candidates
+            if any(keyword in f"{asset.id} {asset.role}".lower() for keyword in keywords)
+        ]
+        return preferred[0].id if preferred else None
+
+    @staticmethod
+    def _segmentation_asset(task: TaskRequest, capability: str) -> str | None:
+        keyword_map = {
+            "building_instance_segmentation": ("building", "house", "房屋", "建筑", "rizhao", "日照"),
+            "forest_segmentation": ("forest", "woodland", "林地", "森林", "jiexiu", "介休"),
+            "water_body_segmentation": ("water", "river", "水体", "河道", "dongying", "东营"),
+        }
+        raster_candidates = [
+            asset
+            for asset in task.inputs
+            if asset.kind.value in {"raster", "directory"}
+            and not any(word in f"{asset.id} {asset.role}".lower() for word in ("lidar", "dsm", "dtm", "ndsm", "chm", "dem", "点云", "高程"))
+        ]
+        keywords = keyword_map.get(capability, ())
+        preferred = [asset for asset in raster_candidates if any(word in f"{asset.id} {asset.role}".lower() for word in keywords)]
+        return (preferred or raster_candidates)[0].id if (preferred or raster_candidates) else None
+
+    @staticmethod
+    def _walk_values(value: Any) -> list[Any]:
+        if isinstance(value, dict):
+            return [leaf for item in value.values() for leaf in Planner._walk_values(item)]
+        if isinstance(value, list):
+            return [leaf for item in value for leaf in Planner._walk_values(item)]
+        return [value]
+
+    @staticmethod
+    def _capabilities_from_prompt(prompt: str) -> list[str]:
+        rules = [
+            (("风力发电", "风机"), "wind_turbine_detection"),
+            (("高压线塔", "电力塔"), "utility_tower_detection"),
+            (("灯杆", "井盖"), "urban_object_detection"),
+            (("建筑物单体", "建筑物数量"), "building_instance_segmentation"),
+            (("汽车", "车辆"), "vehicle_detection"),
+            (("耕地", "农田"), "cultivated_land_segmentation"),
+            (("林地", "森林"), "forest_segmentation"),
+            (("河道水体", "提取水体", "东营水体"), "water_body_segmentation"),
+            (("火点", "热异常"), "thermal_hotspot_detection"),
+            (("土地利用",), "landcover_classification"),
+            (("养殖",), "aquaculture_segmentation"),
+            (("水质",), "water_quality_retrieval"),
+            (("叶面积指数", "lai"), "lai_inversion"),
+            (("屋顶", "光伏"), "roof_plane_extraction"),
+            (("dem", "土方", "填方", "挖方"), "lidar_earthwork"),
+            (("建筑高度", "建筑体量"), "lidar_building_height"),
+            (("生物量", "碳储量"), "biomass_estimation"),
+            (("生态环境", "生态状态"), "ecological_assessment"),
+        ]
+        capabilities = [capability for keywords, capability in rules if any(keyword in prompt for keyword in keywords)]
+        if re.search(r"(?:提取|预测|识别)[^，,。；;]{0,16}(?:建筑|房屋)", prompt) or ("矢量优化" in prompt and "房屋" in prompt):
+            capabilities.append("building_instance_segmentation")
+        if any(word in prompt for word in ("船只", "船舶")):
+            capabilities.append("ship_detection_fusion" if "sar" in prompt and any(word in prompt for word in ("光学", "航空")) else "ship_detection")
+        if any(word in prompt for word in ("海岸线", "岸线")):
+            capabilities.append("shoreline_change" if any(word in prompt for word in ("变化", "对比", "退缩", "侵蚀")) else "coastline_extraction")
+        return list(dict.fromkeys(capabilities))
+
+    def _validate_tools(self, plan: WorkflowPlan) -> None:
+        pending = {request.id for request in plan.tool_requests}
+        unknown = sorted({node.tool for node in plan.nodes if not self.tools.contains(node.tool) and node.tool not in pending})
+        if unknown:
+            raise PlanningError(f"plan contains unregistered tools: {unknown}")
