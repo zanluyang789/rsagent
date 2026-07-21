@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from .config import Settings
 from .executor import WorkflowExecutor
 from .docker_runtime import DockerRuntime
+from .kubernetes_runtime import KubernetesJobRuntime
 from .kafka_bus import KafkaBus
 from .models import ModelRegistry
 from .planner import Planner
@@ -28,7 +29,8 @@ class AnalysisAgent:
         settings.ensure_directories()
         self.tools = build_tool_registry()
         self.docker_runtime = DockerRuntime(settings)
-        self.models = ModelRegistry.load(settings.model_registry_path, self.docker_runtime)
+        self.kubernetes_runtime = KubernetesJobRuntime(settings)
+        self.models = ModelRegistry.load(settings.model_registry_path, self.docker_runtime, self.kubernetes_runtime)
         self.tool_forge = ToolForge(settings, self.tools, self.docker_runtime)
         self.loaded_generated_tools = self.tool_forge.load_existing() if settings.generated_tools_enabled else []
         self.planner = Planner(settings, self.tools, self.models)

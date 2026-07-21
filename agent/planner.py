@@ -58,6 +58,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 "parameters": task.parameters,
                 "available_tools": catalog,
                 "available_model_capabilities": self.models.capabilities(),
+                "available_models": self.models.planning_catalog(),
             },
             ensure_ascii=False,
         )
@@ -284,7 +285,15 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             intents.append(capability)
             if capability == "building_instance_segmentation" and prepared_building_input:
                 compatible_refs = [prepared_building_input]
-            elif capability in {"building_instance_segmentation", "forest_segmentation", "water_body_segmentation"}:
+            elif capability in {
+                "building_instance_segmentation",
+                "road_segmentation",
+                "water_body_segmentation",
+                "forest_segmentation",
+                "cultivated_land_segmentation",
+                "greenhouse_segmentation",
+                "color_steel_building_segmentation",
+            }:
                 preferred = self._segmentation_asset(task, capability)
                 compatible_refs = [f"asset:{preferred}"] if preferred else []
             elif capability in {"lai_inversion", "biomass_estimation"}:
@@ -325,9 +334,12 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             "utility_tower_detection",
             "urban_object_detection",
             "building_instance_segmentation",
+            "road_segmentation",
             "vehicle_detection",
             "ship_detection",
             "ship_detection_fusion",
+            "greenhouse_segmentation",
+            "color_steel_building_segmentation",
         }
         if wants_count:
             for capability, node_id in capability_nodes.items():
@@ -877,6 +889,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         )
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
+        self._expand_categorical_model_outputs(plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -917,6 +930,99 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    def _expand_categorical_model_outputs(self, plan: WorkflowPlan) -> None:
+        """Turn registered categorical-mask model outputs into class-specific vectors."""
+        explicit_sources = {
+            value.split(":", 1)[1].partition("#")[0]
+            for candidate in plan.nodes
+            if candidate.tool == "categorical_mask_to_vector"
+            for value in self._walk_values(candidate.inputs)
+            if isinstance(value, str) and value.startswith("node:")
+        }
+        used_ids = {node.id for node in plan.nodes}
+        replacements: dict[str, str] = {}
+        expanded: list[WorkflowNode] = []
+        inserted_ids: set[str] = set()
+        for node in plan.nodes:
+            expanded.append(node)
+            if node.tool != "model_inference" or node.id in explicit_sources:
+                continue
+            capability = str(node.arguments.get("capability") or "")
+            if not capability:
+                continue
+            try:
+                spec = self.models.select(
+                    capability=capability,
+                    arch=self.settings.machine_arch,
+                    accelerator=str(node.arguments.get("accelerator") or self.settings.accelerator),
+                    model_id=str(node.arguments["model_id"]) if node.arguments.get("model_id") else None,
+                )
+            except LookupError:
+                continue
+            class_values = spec.metadata.get("class_values") or {}
+            class_config = class_values.get(capability)
+            if spec.output_kind.value != "raster" or class_config is None:
+                continue
+            if isinstance(class_config, dict):
+                class_value = int(class_config["value"])
+                class_name = str(class_config.get("name") or capability)
+            else:
+                class_value = int(class_config)
+                class_name = capability
+            vector_id = f"{node.id}_class_{class_value}"
+            suffix = 2
+            while vector_id in used_ids:
+                vector_id = f"{node.id}_class_{class_value}_{suffix}"
+                suffix += 1
+            used_ids.add(vector_id)
+            inserted_ids.add(vector_id)
+            expanded.append(
+                WorkflowNode(
+                    id=vector_id,
+                    tool="categorical_mask_to_vector",
+                    depends_on=[node.id],
+                    inputs={"input": f"node:{node.id}"},
+                    arguments={
+                        "class_value": class_value,
+                        "class_name": class_name,
+                        "band": int(spec.metadata.get("mask_band", 1)),
+                        "merge_adjacent": True,
+                        "minimum_pixels": int(node.arguments.get("minimum_pixels", 1)),
+                        "format": str(node.arguments.get("vector_format", "gpkg")),
+                    },
+                    title=f"从全分类掩膜提取{class_name}矢量",
+                )
+            )
+            replacements[node.id] = vector_id
+            plan.assumptions.append(
+                f"模型 {spec.id} 输出全分类掩膜；{class_name}使用像元值 {class_value} 矢量化"
+            )
+        if not replacements:
+            return
+
+        def rewrite(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: rewrite(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, str) and value.startswith("node:") and "#" not in value:
+                node_id = value.split(":", 1)[1]
+                if node_id in replacements:
+                    return f"node:{replacements[node_id]}"
+            return value
+
+        for node in expanded:
+            if node.id in inserted_ids:
+                continue
+            node.inputs = rewrite(node.inputs)
+            inferred = {
+                value.split(":", 1)[1].partition("#")[0]
+                for value in self._walk_values(node.inputs)
+                if isinstance(value, str) and value.startswith("node:")
+            }
+            node.depends_on = sorted(set(node.depends_on) | inferred)
+        plan.nodes = expanded
 
     @staticmethod
     def _primary_vector(task: TaskRequest) -> str | None:
@@ -962,8 +1068,12 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     def _segmentation_asset(task: TaskRequest, capability: str) -> str | None:
         keyword_map = {
             "building_instance_segmentation": ("building", "house", "房屋", "建筑", "rizhao", "日照"),
+            "road_segmentation": ("road", "道路"),
             "forest_segmentation": ("forest", "woodland", "林地", "森林", "jiexiu", "介休"),
             "water_body_segmentation": ("water", "river", "水体", "河道", "dongying", "东营"),
+            "cultivated_land_segmentation": ("cropland", "farmland", "耕地", "农田"),
+            "greenhouse_segmentation": ("greenhouse", "大棚"),
+            "color_steel_building_segmentation": ("color_steel", "彩钢房"),
         }
         raster_candidates = [
             asset
@@ -1008,6 +1118,26 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         capabilities = [capability for keywords, capability in rules if any(keyword in prompt for keyword in keywords)]
         if re.search(r"(?:提取|预测|识别)[^，,。；;]{0,16}(?:建筑|房屋)", prompt) or ("矢量优化" in prompt and "房屋" in prompt):
             capabilities.append("building_instance_segmentation")
+        if re.search(r"(?:提取|预测|识别)[^，,。；;]{0,16}道路", prompt):
+            capabilities.append("road_segmentation")
+        if "水体" in prompt and any(word in prompt for word in ("提取", "预测", "识别", "解译", "分类")):
+            capabilities.append("water_body_segmentation")
+        if "大棚" in prompt:
+            capabilities.append("greenhouse_segmentation")
+        if "彩钢房" in prompt:
+            capabilities.append("color_steel_building_segmentation")
+        if any(word in prompt for word in ("全分类", "全部类别", "七分类", "7类")):
+            capabilities.extend(
+                [
+                    "building_instance_segmentation",
+                    "road_segmentation",
+                    "water_body_segmentation",
+                    "forest_segmentation",
+                    "cultivated_land_segmentation",
+                    "greenhouse_segmentation",
+                    "color_steel_building_segmentation",
+                ]
+            )
         if any(word in prompt for word in ("船只", "船舶")):
             capabilities.append("ship_detection_fusion" if "sar" in prompt and any(word in prompt for word in ("光学", "航空")) else "ship_detection")
         if any(word in prompt for word in ("海岸线", "岸线")):

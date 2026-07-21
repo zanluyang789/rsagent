@@ -28,6 +28,8 @@ ENV AGENT_RUN_MODE=platform_job \
     AGENT_ACCELERATOR=auto \
     LOG_LEVEL=INFO \
     AGENT_DOCKER_ENABLED=false \
+    AGENT_KUBERNETES_ENABLED=true \
+    AGENT_KUBERNETES_NAMESPACE=ars-theme \
     GENERATED_TOOLS_ENABLED=false \
     GENERATED_TOOLS_ROOT=/tmp/rs-agent-generated-tools
 

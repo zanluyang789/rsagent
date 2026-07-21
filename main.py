@@ -37,6 +37,8 @@ def main() -> int:
                     "machine_arch": settings.machine_arch,
                     "docker_enabled": settings.docker_enabled,
                     "docker_network": settings.docker_network,
+                    "kubernetes_enabled": settings.kubernetes_enabled,
+                    "kubernetes_namespace": os.getenv("AGENT_KUBERNETES_NAMESPACE", "auto"),
                     "generated_tools_enabled": settings.generated_tools_enabled,
                     "generated_tools_root": str(settings.generated_tools_root),
                     "system_ingest_enabled": bool(settings.system_ingest_endpoint),

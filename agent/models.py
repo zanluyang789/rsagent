@@ -12,13 +12,14 @@ from pydantic import BaseModel, Field
 
 from .schemas import Artifact, AssetKind, ToolResult
 from .docker_runtime import DockerRuntime
+from .kubernetes_runtime import KubernetesJobRuntime
 
 
 class ModelSpec(BaseModel):
     id: str
     title: str
     capabilities: list[str]
-    runtime: Literal["command", "http", "docker_job", "docker_service"] = "command"
+    runtime: Literal["command", "http", "docker_job", "docker_service", "kubernetes_job"] = "command"
     command: list[str] = Field(default_factory=list)
     endpoint: str | None = None
     method: Literal["POST"] = "POST"
@@ -50,20 +51,49 @@ class ModelSpec(BaseModel):
 
 
 class ModelRegistry:
-    def __init__(self, specs: list[ModelSpec] | None = None, docker_runtime: DockerRuntime | None = None) -> None:
+    def __init__(
+        self,
+        specs: list[ModelSpec] | None = None,
+        docker_runtime: DockerRuntime | None = None,
+        kubernetes_runtime: KubernetesJobRuntime | None = None,
+    ) -> None:
         self.specs = specs or []
         self.docker_runtime = docker_runtime
+        self.kubernetes_runtime = kubernetes_runtime
+        self._task_cache: dict[str, ToolResult] = {}
 
     @classmethod
-    def load(cls, path: Path, docker_runtime: DockerRuntime | None = None) -> "ModelRegistry":
+    def load(
+        cls,
+        path: Path,
+        docker_runtime: DockerRuntime | None = None,
+        kubernetes_runtime: KubernetesJobRuntime | None = None,
+    ) -> "ModelRegistry":
         if not path.exists():
-            return cls([], docker_runtime)
+            return cls([], docker_runtime, kubernetes_runtime)
         payload = json.loads(path.read_text(encoding="utf-8"))
         items = payload.get("models", payload) if isinstance(payload, dict) else payload
-        return cls([ModelSpec.model_validate(item) for item in items], docker_runtime)
+        return cls([ModelSpec.model_validate(item) for item in items], docker_runtime, kubernetes_runtime)
 
     def capabilities(self) -> list[str]:
         return sorted({cap for spec in self.specs for cap in spec.capabilities})
+
+    def planning_catalog(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": spec.id,
+                "title": spec.title,
+                "capabilities": spec.capabilities,
+                "runtime": spec.runtime,
+                "output_kind": spec.output_kind.value,
+                "metadata": {
+                    key: spec.metadata[key]
+                    for key in ("mask_band", "class_values")
+                    if key in spec.metadata
+                },
+            }
+            for spec in self.specs
+        ]
 
     def select(self, capability: str, arch: str, accelerator: str = "auto", model_id: str | None = None) -> ModelSpec:
         candidates = [s for s in self.specs if capability in s.capabilities and (not model_id or s.id == model_id)]
@@ -90,9 +120,16 @@ class ModelRegistry:
         inputs: dict[str, Any],
         parameters: dict[str, Any],
     ) -> ToolResult:
+        cache_key = self._cache_key(spec, task_id, inputs, parameters)
+        cached = self._task_cache.get(cache_key)
+        if cached is not None:
+            copied = ToolResult.model_validate(cached.model_dump(mode="python"))
+            copied.metrics["model_cache_hit"] = True
+            return copied
         output_dir.mkdir(parents=True, exist_ok=True)
         if spec.runtime == "command":
-            return self._run_command(spec, task_id, output_dir, inputs, parameters)
+            result = self._run_command(spec, task_id, output_dir, inputs, parameters)
+            return self._remember(cache_key, result)
         if spec.runtime in {"docker_job", "docker_service"}:
             if self.docker_runtime is None:
                 raise RuntimeError("Docker model runtime is not configured")
@@ -103,13 +140,50 @@ class ModelRegistry:
                 log_path = output_dir / f"{spec.id}.docker.log"
                 if log_path.exists():
                     artifacts.append(Artifact(id=f"{spec.id}_docker_log", uri=str(log_path), kind=AssetKind.table, media_type="text/plain"))
-                return ToolResult(artifacts=artifacts, metrics={"model_id": spec.id, "runtime": "docker_job"})
+                result = ToolResult(artifacts=artifacts, metrics={"model_id": spec.id, "runtime": "docker_job"})
+                return self._remember(cache_key, result)
             self.docker_runtime.ensure_model_service(spec, values)
             result = self._run_http(spec, task_id, output_dir, inputs, parameters)
             result.metrics.setdefault("runtime", "docker_service")
             result.metrics.setdefault("container_name", spec.container_name)
-            return result
-        return self._run_http(spec, task_id, output_dir, inputs, parameters)
+            return self._remember(cache_key, result)
+        if spec.runtime == "kubernetes_job":
+            if self.kubernetes_runtime is None:
+                raise RuntimeError("Kubernetes model runtime is not configured")
+            values = self._template_values(task_id, output_dir, inputs, parameters)
+            self.kubernetes_runtime.run_model_job(spec, values, output_dir)
+            artifacts = self._discover_outputs(spec, output_dir)
+            log_path = output_dir / f"{spec.id}.kubernetes.log"
+            if log_path.exists():
+                artifacts.append(
+                    Artifact(
+                        id=f"{spec.id}_kubernetes_log",
+                        uri=str(log_path),
+                        kind=AssetKind.table,
+                        media_type="text/plain",
+                    )
+                )
+            if not any(artifact.kind == spec.output_kind for artifact in artifacts):
+                raise RuntimeError(
+                    f"model Kubernetes Job {spec.id} completed but no output matched {spec.output_globs} in {output_dir}"
+                )
+            result = ToolResult(artifacts=artifacts, metrics={"model_id": spec.id, "runtime": "kubernetes_job"})
+            return self._remember(cache_key, result)
+        result = self._run_http(spec, task_id, output_dir, inputs, parameters)
+        return self._remember(cache_key, result)
+
+    def _remember(self, cache_key: str, result: ToolResult) -> ToolResult:
+        self._task_cache[cache_key] = ToolResult.model_validate(result.model_dump(mode="python"))
+        return result
+
+    def _cache_key(self, spec: ModelSpec, task_id: str, inputs: dict[str, Any], parameters: dict[str, Any]) -> str:
+        payload = {
+            "model": spec.id,
+            "task": task_id,
+            "inputs": {key: self._value_to_uri(value) for key, value in sorted(inputs.items())},
+            "parameters": parameters,
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
     def _run_command(
         self,

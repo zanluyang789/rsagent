@@ -16,7 +16,15 @@ def generate_report(
     metrics = {node_id: result.metrics for node_id, result in results.items() if result.metrics}
     details = {node_id: result.details for node_id, result in results.items() if result.details}
     warnings = list(dict.fromkeys(plan.assumptions + [warning for result in results.values() for warning in result.warnings]))
-    artifacts = [artifact for result in results.values() for artifact in result.artifacts]
+    artifacts: list[Artifact] = []
+    seen_artifacts: set[str] = set()
+    for result in results.values():
+        for artifact in result.artifacts:
+            key = str(Path(artifact.uri))
+            if key in seen_artifacts:
+                continue
+            seen_artifacts.add(key)
+            artifacts.append(artifact)
     payload = {
         "taskId": task.task_id,
         "request": task.prompt,

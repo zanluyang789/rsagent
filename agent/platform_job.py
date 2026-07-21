@@ -19,7 +19,7 @@ from .service import AnalysisAgent
 LOGGER = logging.getLogger(__name__)
 PROMPT_ENV_NAMES = ("AGENT_PROMPT", "TASK_PROMPT", "USER_PROMPT", "ANALYSIS_PROMPT", "PROMPT", "QUERY")
 VECTOR_SUFFIXES = {".shp", ".gpkg", ".geojson", ".json"}
-VECTOR_PROMPT_TERMS = ("shp", "矢量", "图斑", "建筑物", "道路", "河道", "水体", "林地", "耕地", "面积")
+VECTOR_PROMPT_TERMS = ("shp", "shapefile", "矢量", "图斑", "面积字段", "总面积", "拓扑")
 
 
 def _descriptor_path(value: str) -> str:

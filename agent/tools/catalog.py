@@ -18,6 +18,7 @@ from .gis import (
     write_metrics_json,
 )
 from .inference import model_inference
+from .classified_mask import categorical_mask_to_vector
 from .domain import (
     building_volume,
     pv_potential,
@@ -76,7 +77,8 @@ def build_tool_registry() -> ToolRegistry:
     add("vector_export", "矢量格式导出", "把模型或处理结果导出为 Shapefile、GeoPackage 或 GeoJSON。", vector_export, categories=["vector", "export"], input_kinds=["vector"], output_kinds=["vector"], parameters={"format": "shp|gpkg|geojson", "output_path": "optional"})
     add("vector_count_within", "分区计数与利用率", "把检测结果按上传的 AOI 分区计数；提供容量字段时计算停车位利用率。", vector_count_within, categories=["vector", "statistics"], input_kinds=["vector", "vector"], output_kinds=["vector", "metrics"], parameters={"area_id_field": "optional", "capacity_field": "optional", "count_field": "default object_cnt"}, requirements=["停车利用率需要容量字段或上游车位检测结果"])
     add("raster_ndvi", "NDVI 长势分析", "按红光和近红外波段计算 NDVI，并按 0.2、0.5 默认阈值分级统计。", raster_ndvi, categories=["raster", "agriculture"], input_kinds=["raster"], output_kinds=["raster", "metrics"], parameters={"nir_band": "required 1-based band", "red_band": "required 1-based band", "low_threshold": 0.2, "high_threshold": 0.5}, requirements=["必须有红光和近红外波段"])
-    add("model_inference", "解译模型推理", "按 capability、架构和加速器从模型注册表选择 command、HTTP 或 Docker 模型运行。", model_inference, categories=["model", "inference"], input_kinds=["raster", "directory", "pointcloud", "vector"], output_kinds=["raster", "vector", "metrics"], parameters={"capability": "required", "model_id": "optional", "accelerator": "auto|cpu|cuda|npu"}, requirements=["模型能力必须已注册"])
+    add("model_inference", "解译模型推理", "按 capability、架构和加速器从模型注册表选择 command、HTTP、Docker 或 Kubernetes Job 模型运行。", model_inference, categories=["model", "inference"], input_kinds=["raster", "directory", "pointcloud", "vector"], output_kinds=["raster", "vector", "metrics"], parameters={"capability": "required", "model_id": "optional", "accelerator": "auto|cpu|cuda|npu"}, requirements=["模型能力必须已注册"])
+    add("categorical_mask_to_vector", "分类掩膜按值矢量化", "从单波段分类掩膜中选择指定像元值并矢量化；现场全分类模型约定 1建筑、2道路、3水体、4林地、5耕地、6大棚、7彩钢房。", categorical_mask_to_vector, categories=["raster", "vector", "postprocess"], input_kinds=["raster"], output_kinds=["vector", "metrics"], parameters={"class_value": "required integer", "class_name": "required", "band": 1, "merge_adjacent": True, "minimum_pixels": 1, "format": "gpkg|shp"}, requirements=["输入必须是具有 CRS 的单波段分类掩膜；类别值必须与模型版本一致"])
     add("summarize_inference", "解译成果统计", "对模型返回的矢量自动统计数量、面积和类别；对结构化指标直接透传。", summarize_inference, categories=["statistics", "inference"], input_kinds=["vector", "metrics"], output_kinds=["metrics"], parameters={"class_field": "optional", "area_crs": "optional"})
     add("vector_area_ratio", "面积占比", "将目标矢量裁到 AOI 后，统计目标面积、AOI 面积和占比。", vector_area_ratio, categories=["statistics", "agriculture", "ecology"], input_kinds=["vector", "vector"], output_kinds=["vector", "metrics"], parameters={"area_crs": "optional"})
     add("vector_size_classify", "大中小尺寸分类", "按面积、主轴长或周长阈值分为大、中、小三类，写入属性字段并统计。", vector_size_classify, categories=["statistics", "marine", "urban"], input_kinds=["vector"], output_kinds=["vector", "metrics"], parameters={"measure": "area|major_axis|perimeter", "small_max": "required; m² for area, m otherwise", "medium_max": "required", "field": "default size_cls", "format": "gpkg|shp"}, requirements=["必须由业务方确定尺寸阈值和度量口径"])

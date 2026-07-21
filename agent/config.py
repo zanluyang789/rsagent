@@ -41,6 +41,8 @@ class Settings:
     docker_data_mount: str | None = None
     docker_model_mount: str | None = None
     docker_pull_policy: str = "if_not_present"
+    kubernetes_enabled: bool = False
+    kubernetes_poll_seconds: float = 2.0
     generated_tools_enabled: bool = False
     generated_tools_root: Path = Path("./generated-tools")
     generated_tool_image: str = "rs-analysis-agent:0.4.0-arm64"
@@ -87,6 +89,8 @@ class Settings:
             docker_data_mount=os.getenv("AGENT_DOCKER_DATA_MOUNT"),
             docker_model_mount=os.getenv("AGENT_DOCKER_MODEL_MOUNT"),
             docker_pull_policy=os.getenv("AGENT_DOCKER_PULL_POLICY", "if_not_present"),
+            kubernetes_enabled=_bool(os.getenv("AGENT_KUBERNETES_ENABLED"), False),
+            kubernetes_poll_seconds=float(os.getenv("AGENT_KUBERNETES_POLL_SECONDS", "2")),
             generated_tools_enabled=_bool(os.getenv("GENERATED_TOOLS_ENABLED"), False),
             generated_tools_root=generated_root,
             generated_tool_image=os.getenv("GENERATED_TOOL_IMAGE", "rs-analysis-agent:0.4.0-arm64"),

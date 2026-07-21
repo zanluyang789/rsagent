@@ -1,0 +1,91 @@
+{
+  "models": [
+    {
+      "id": "cangling-all-class-v1.5.9",
+      "title": "航空影像七分类解译模型",
+      "capabilities": [
+        "landcover_classification",
+        "building_instance_segmentation",
+        "road_segmentation",
+        "water_body_segmentation",
+        "forest_segmentation",
+        "cultivated_land_segmentation",
+        "greenhouse_segmentation",
+        "color_steel_building_segmentation"
+      ],
+      "runtime": "kubernetes_job",
+      "image": "192.168.100.41:5005/cangling/mindie-gdal-mmdet-mmseg-sam3:v1.5.9-clieseg",
+      "container_environment": {
+        "PATH_OUTPUT": "{output_dir}",
+        "SYS_RESOURCE": "10",
+        "PATH_WORKING": "{output_dir}/working",
+        "SUPPORT_IMAGE_FORMATS": "tiff|tif|dat|bsq|img|jp2|vrt",
+        "CLCORE": "1",
+        "YC_TASK_ID": "0",
+        "ENTRY_POINT": "all",
+        "DATA_INPUT_DIR1": "{input:input}",
+        "AI_SERVER_URL": "http://localhost:8078",
+        "TEMP_PATH": "/var/",
+        "KAFKA_SERVER_IP_PORT": "192.168.100.41:9093",
+        "AI_TASK_ID": "RS_MODEL_{task_id}",
+        "KAFKA_TASK_ID": "RS_MODEL_{task_id}",
+        "DATA_OUTPUT_DIR": "{output_dir}",
+        "KAFKA_TOPIC": "ars-theme.algorithm_message_topic"
+      },
+      "pull_policy": "if_not_present",
+      "platforms": ["aarch64"],
+      "accelerators": ["npu"],
+      "priority": 500,
+      "timeout_seconds": 86400,
+      "output_kind": "raster",
+      "output_media_type": "image/tiff; application=geotiff",
+      "output_globs": ["out_single/*.tif", "out_single/*.tiff"],
+      "metadata": {
+        "mask_band": 1,
+        "class_values": {
+          "building_instance_segmentation": {"value": 1, "name": "建筑"},
+          "road_segmentation": {"value": 2, "name": "道路"},
+          "water_body_segmentation": {"value": 3, "name": "水体"},
+          "forest_segmentation": {"value": 4, "name": "林地"},
+          "cultivated_land_segmentation": {"value": 5, "name": "耕地"},
+          "greenhouse_segmentation": {"value": 6, "name": "大棚"},
+          "color_steel_building_segmentation": {"value": 7, "name": "彩钢房"}
+        },
+        "kubernetes": {
+          "namespace": "ars-theme",
+          "service_account_name": "default",
+          "backoff_limit": 0,
+          "ttl_seconds_after_finished": 3600,
+          "node_selector": {"gpu.type": "node42"},
+          "resources": {
+            "requests": {
+              "cpu": "16",
+              "memory": "32Gi",
+              "ephemeral-storage": "50Gi",
+              "huawei.com/Ascend910": "1"
+            },
+            "limits": {
+              "cpu": "16",
+              "memory": "32Gi",
+              "ephemeral-storage": "50Gi",
+              "huawei.com/Ascend910": "1"
+            }
+          },
+          "security_context": {
+            "allowPrivilegeEscalation": true,
+            "capabilities": {"add": ["ALL"]}
+          },
+          "host_paths": [
+            {
+              "name": "shared-data",
+              "host_path": "/home/192.168.200.41/share",
+              "mount_path": "/41/share",
+              "type": "DirectoryOrCreate"
+            }
+          ],
+          "shm": {"mount_path": "/dev/shm"}
+        }
+      }
+    }
+  ]
+}
