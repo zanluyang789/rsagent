@@ -105,6 +105,14 @@ Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设�
 `AGENT_RUN_MODE=auto` 时，如果同时检测到平台任务号和 `DATA_INPUT*`/`DATA_OUTPUT_DIR`，会自动进入
 JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 
+已有完整 Agent 镜像时，可用代码覆盖镜像快速生成工具箱版本，不会重新安装系统和 Python 依赖：
+
+```bash
+docker build --pull=false -f Dockerfile.code \
+  --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
+  -t rs-analysis-agent:0.4.0-platform-job-arm64 .
+```
+
 ## Kafka 消息协议
 
 默认主题：
