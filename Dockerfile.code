@@ -4,6 +4,7 @@ FROM ${BASE_AGENT_IMAGE}
 # 只覆盖 Python 业务代码，复用基础镜像中已经安装好的 ARM/GDAL/Python 依赖。
 COPY --chown=10001:10001 agent /app/agent
 COPY --chown=10001:10001 main.py ProgressMessageSender.py send_kafka_msg.py /app/
+COPY --chown=10001:10001 config /app/config
 
 USER agent
 CMD ["python", "main.py"]
