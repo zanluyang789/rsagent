@@ -167,6 +167,15 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 current_vector = f"node:{node_id}"
             else:
                 missing.append("面积字段计算需要矢量输入")
+        wants_total_area = "总面积" in prompt or (
+            "面积" in prompt and any(word in prompt for word in ("统计", "汇总", "合计", "计算"))
+        )
+        if wants_total_area:
+            intents.append("vector_area_statistics")
+            if current_vector:
+                add("vector_stats", {"input": current_vector}, task.parameters, "统计矢量总面积")
+            elif any(word in prompt for word in ("shp", "shapefile", "矢量", "图层", "图斑")):
+                missing.append("总面积统计需要上传一个 Shapefile、GeoPackage 或 GeoJSON 矢量文件")
         if "cgcs2000" in prompt or "坐标系" in prompt or "重投影" in prompt:
             intents.append("reproject")
             target = task.parameters.get("target_crs")

@@ -41,6 +41,23 @@ def test_ndvi_requires_band_metadata() -> None:
     assert "近红外" in plan.missing_requirements[0]
 
 
+def test_rule_plan_vector_total_area() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "area-total",
+            "messageContent": {
+                "prompt": "对这个 shp 计算下总面积",
+                "inputs": [{"id": "parcel", "uri": "/data/parcel.shp", "kind": "vector"}],
+            },
+        }
+    )
+
+    plan = planner().plan(task)
+
+    assert not plan.missing_requirements
+    assert plan.nodes[0].tool == "vector_stats"
+
+
 def test_explicit_workflow() -> None:
     task = TaskRequest(
         prompt="执行",

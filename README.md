@@ -113,6 +113,16 @@ docker build --pull=false -f Dockerfile.code \
   -t rs-analysis-agent:0.4.0-platform-job-arm64 .
 ```
 
+如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
+
+```bash
+docker build --pull=false -f Dockerfile.site-job \
+  --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
+  -t rs-analysis-agent:0.4.0-site-job-arm64 .
+```
+
+平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。
+
 ## Kafka 消息协议
 
 默认主题：

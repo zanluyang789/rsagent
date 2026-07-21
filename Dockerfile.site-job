@@ -1,0 +1,38 @@
+ARG BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64
+FROM ${BASE_AGENT_IMAGE}
+
+ARG DEEPSEEK_BASE_URL=http://192.168.100.43:7000/v1
+ARG DEEPSEEK_MODEL=ds
+ARG DEEPSEEK_API_KEY=local
+ARG KAFKA_BOOTSTRAP_SERVERS=192.168.100.41:9093
+ARG KAFKA_TOPIC=ars-theme.algorithm_message_topic
+
+# 现场工具箱不传 --env-file，因此把固定配置写入镜像环境。
+# KAFKA_TASK_ID、AI_TASK_ID、AGENT_PROMPT、DATA_INPUT_DIR*、DATA_OUTPUT_DIR
+# 仍由平台按每个任务动态注入，并会覆盖同名镜像变量。
+ENV AGENT_RUN_MODE=platform_job \
+    DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY} \
+    DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL} \
+    DEEPSEEK_MODEL=${DEEPSEEK_MODEL} \
+    PLANNER_TIMEOUT_SECONDS=120 \
+    TASK_TIMEOUT_SECONDS=86400 \
+    KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS} \
+    KAFKA_SERVER_IP_PORT=${KAFKA_BOOTSTRAP_SERVERS} \
+    KAFKA_PROGRESS_TOPIC=${KAFKA_TOPIC} \
+    KAFKA_RESULT_TOPIC=${KAFKA_TOPIC} \
+    KAFKA_TOPIC=${KAFKA_TOPIC} \
+    AGENT_OUTPUT_ROOT=/tmp/rs-agent-output \
+    AGENT_ALLOWED_DATA_ROOTS=/41/share,/models,/tmp/rs-agent-output \
+    MODEL_REGISTRY_PATH=/app/config/models.json \
+    AGENT_ACCELERATOR=auto \
+    LOG_LEVEL=INFO \
+    AGENT_DOCKER_ENABLED=false \
+    GENERATED_TOOLS_ENABLED=false \
+    GENERATED_TOOLS_ROOT=/tmp/rs-agent-generated-tools
+
+COPY --chown=10001:10001 agent /app/agent
+COPY --chown=10001:10001 main.py ProgressMessageSender.py send_kafka_msg.py /app/
+COPY --chown=10001:10001 config /app/config
+
+USER agent
+CMD ["python", "main.py"]
