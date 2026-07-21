@@ -869,6 +869,20 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._validate_tools(plan)
+        available_assets = {asset.id for asset in task.inputs}
+        missing_asset_references: dict[str, list[str]] = {}
+        for node in plan.nodes:
+            for value in self._walk_values(node.inputs):
+                if not isinstance(value, str) or not value.startswith("asset:"):
+                    continue
+                asset_id = value.split(":", 1)[1]
+                if asset_id not in available_assets:
+                    missing_asset_references.setdefault(asset_id, []).append(node.id)
+        for asset_id, node_ids in missing_asset_references.items():
+            reference = f"asset:{asset_id}" if asset_id else "asset:<empty>"
+            plan.missing_requirements.append(
+                f"缺少规划所引用的输入资产：{reference}（节点 {', '.join(dict.fromkeys(node_ids))}）；请上传对应数据后重试"
+            )
         unique_requests = {}
         for request in plan.tool_requests:
             if not self.tools.contains(request.id):

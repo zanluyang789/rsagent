@@ -51,3 +51,24 @@ def test_explicit_workflow() -> None:
     )
     plan = planner().plan(task)
     assert plan.nodes[0].tool == "inspect_asset"
+
+
+def test_unknown_asset_reference_becomes_missing_requirement() -> None:
+    task = TaskRequest(
+        prompt="对我上传的 shp 增加面积字段",
+        workflow={
+            "name": "area",
+            "nodes": [
+                {
+                    "id": "n1",
+                    "tool": "vector_add_area",
+                    "inputs": {"input": "asset:0"},
+                    "arguments": {"field": "area_m2"},
+                }
+            ],
+        },
+    )
+
+    plan = planner().plan(task)
+
+    assert any("asset:0" in item and "请上传对应数据后重试" in item for item in plan.missing_requirements)
