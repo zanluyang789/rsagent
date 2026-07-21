@@ -91,16 +91,27 @@ class WorkflowExecutor:
             )
         except Exception as exc:
             error_path = output_dir / "error.log"
-            error_path.write_text(traceback.format_exc(), encoding="utf-8")
+            artifacts: list[Artifact] = []
+            warnings: list[str] = []
+            progress_extra: dict[str, Any] = {}
+            try:
+                error_path.write_text(traceback.format_exc(), encoding="utf-8")
+                artifacts.append(Artifact(id="error_log", uri=str(error_path), media_type="text/plain"))
+                progress_extra["errorLog"] = str(error_path)
+            except OSError as log_exc:
+                warning = f"错误日志无法写入 {error_path}：{log_exc}；已保留原始任务错误"
+                warnings.append(warning)
+                progress_extra["errorLogWriteError"] = str(log_exc)
             if progress:
-                progress(100, "failed", str(exc), {"errorLog": str(error_path)})
+                progress(100, "failed", str(exc), progress_extra)
             return TaskResult(
                 task_id=task.task_id,
                 status="failed",
                 started_at=started,
                 finished_at=TaskResult.now(),
                 plan=plan,
-                artifacts=[Artifact(id="error_log", uri=str(error_path), media_type="text/plain")],
+                artifacts=artifacts,
+                warnings=warnings,
                 error=str(exc),
             )
 

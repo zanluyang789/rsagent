@@ -6,6 +6,7 @@ ARG DEEPSEEK_MODEL=ds
 ARG DEEPSEEK_API_KEY=local
 ARG KAFKA_BOOTSTRAP_SERVERS=192.168.100.41:9093
 ARG KAFKA_TOPIC=ars-theme.algorithm_message_topic
+ARG SITE_USER=0:0
 
 # 现场工具箱不传 --env-file，因此把固定配置写入镜像环境。
 # KAFKA_TASK_ID、AI_TASK_ID、AGENT_PROMPT、DATA_INPUT_DIR*、DATA_OUTPUT_DIR
@@ -34,5 +35,6 @@ COPY --chown=10001:10001 agent /app/agent
 COPY --chown=10001:10001 main.py ProgressMessageSender.py send_kafka_msg.py /app/
 COPY --chown=10001:10001 config /app/config
 
-USER agent
+# 现场平台的共享输出目录通常只允许 root JOB 写入；可在构建时用 SITE_USER 覆盖。
+USER ${SITE_USER}
 CMD ["python", "main.py"]

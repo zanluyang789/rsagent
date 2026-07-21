@@ -32,3 +32,33 @@ def test_explicit_kafka_mode_disables_platform_auto_detection() -> None:
     }
 
     assert not platform_job_requested(env)
+
+
+def test_platform_asset_descriptor_resolves_single_shapefile(tmp_path) -> None:
+    for suffix in (".shp", ".shx", ".dbf", ".prj"):
+        (tmp_path / f"pred{suffix}").touch()
+    env = {
+        "KAFKA_TASK_ID": "KAFKA_TASKID_328",
+        "DATA_INPUT_DIR1": str({"path": str(tmp_path), "size_bytes": 0, "suffix": ""}),
+        "DATA_OUTPUT_DIR": str(tmp_path / "output"),
+        "AGENT_PROMPT": "对这个里面的shp计算下总面积",
+    }
+
+    message = build_platform_message(env)
+
+    assert message["messageContent"]["DATA_INPUT_DIR1"] == str(tmp_path / "pred.shp")
+    assert "_platform_missing_requirements" not in message["messageContent"]
+
+
+def test_missing_platform_input_is_reported_before_execution(tmp_path) -> None:
+    missing = tmp_path / "missing"
+    message = build_platform_message(
+        {
+            "KAFKA_TASK_ID": "KAFKA_TASKID_329",
+            "DATA_INPUT_DIR1": str({"path": str(missing)}),
+            "AGENT_PROMPT": "计算矢量面积",
+        }
+    )
+
+    requirements = message["messageContent"]["_platform_missing_requirements"]
+    assert str(missing) in requirements[0]
