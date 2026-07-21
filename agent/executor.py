@@ -165,5 +165,9 @@ class WorkflowExecutor:
                 return result.artifacts[index]
             if result.artifacts:
                 return result.artifacts[0]
+            if isinstance(result.metrics, dict):
+                for key in ("path", "uri"):
+                    if result.metrics.get(key):
+                        return result.metrics[key]
             return result.metrics
         return value

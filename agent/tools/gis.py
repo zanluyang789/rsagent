@@ -25,8 +25,9 @@ def _uri(value: Any) -> str:
     if hasattr(value, "uri"):
         return str(value.uri)
     if isinstance(value, dict):
-        if "uri" in value:
-            return str(value["uri"])
+        for key in ("uri", "path"):
+            if value.get(key):
+                return str(value[key])
         artifacts = value.get("artifacts")
         if artifacts:
             return _uri(artifacts[0])

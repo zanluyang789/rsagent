@@ -50,6 +50,49 @@ def test_chained_vector_postprocessing(tmp_path: Path) -> None:
     assert "area_m2" in output.columns
 
 
+def test_inspect_then_area_and_stats_workflow(tmp_path: Path) -> None:
+    source = tmp_path / "pred.shp"
+    gpd.GeoDataFrame(
+        {"class_id": [1, 1]},
+        geometry=[box(113.25, 34.73, 113.26, 34.74), box(113.27, 34.75, 113.28, 34.76)],
+        crs="EPSG:4490",
+    ).to_file(source)
+    agent = AnalysisAgent(settings(tmp_path))
+    result = agent.handle(
+        {
+            "taskId": "inspect-area-stats",
+            "messageContent": {
+                "prompt": "检查矢量，增加面积字段并统计总面积",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "vector"}],
+                "workflow": {
+                    "name": "inspect-area-stats",
+                    "nodes": [
+                        {"id": "n1", "tool": "inspect_asset", "inputs": {"input": "asset:data_input_dir1"}},
+                        {
+                            "id": "n2",
+                            "tool": "vector_add_area",
+                            "depends_on": ["n1"],
+                            "inputs": {"input": "node:n1"},
+                            "arguments": {"field": "area_m2"},
+                        },
+                        {
+                            "id": "n3",
+                            "tool": "vector_stats",
+                            "depends_on": ["n2"],
+                            "inputs": {"input": "node:n2"},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed"
+    assert result.metrics["n1"]["feature_count"] == 2
+    assert result.metrics["n2"]["total_area_m2"] > 0
+    assert result.metrics["n3"]["total_area_m2"] > 0
+
+
 def test_ndvi_workflow(tmp_path: Path) -> None:
     source = tmp_path / "multispectral.tif"
     red = np.array([[10, 10, 30], [10, 20, 10]], dtype="float32")
