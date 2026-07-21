@@ -85,6 +85,26 @@ Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设�
 
 设置 `AGENT_ACCELERATOR=npu` 会只选择声明支持 NPU 的模型；`auto` 的选择顺序为 NPU、CUDA、CPU，并同时检查当前机器架构。
 
+### 平台工具箱 JOB 模式
+
+除常驻 Kafka 消费者外，Agent 也兼容平台按任务执行一次 `docker run` 的工具箱方式。设置
+`AGENT_RUN_MODE=platform_job` 后，主程序直接从平台注入的全局环境变量构造任务，完成后通过
+`KAFKA_TOPIC` 回传进度和结果并退出，不需要 `KAFKA_REQUEST_TOPIC`。
+
+| 平台变量 | 用途 |
+|---|---|
+| `AGENT_PROMPT` | 用户输入的自然语言遥感任务，必填 |
+| `DATA_INPUT_DIR1`、`DATA_INPUT_DIR2`… | 平台输入文件或目录，可多个 |
+| `DATA_OUTPUT_DIR` | 本次任务输出目录 |
+| `KAFKA_SERVER_IP_PORT` | Kafka Broker，兼容旧平台变量名 |
+| `KAFKA_TOPIC` | 进度和结果回传 Topic |
+| `KAFKA_TASK_ID` | Kafka 消息关联任务号 |
+| `AI_TASK_ID`、`YC_TASK_ID`、`YC_PROJECT_ID` | 平台业务标识，会写入任务参数 |
+| `AGENT_PARAMETERS_JSON` | 可选 JSON 业务参数 |
+
+`AGENT_RUN_MODE=auto` 时，如果同时检测到平台任务号和 `DATA_INPUT*`/`DATA_OUTPUT_DIR`，会自动进入
+JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
+
 ## Kafka 消息协议
 
 默认主题：

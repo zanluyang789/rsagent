@@ -3,15 +3,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 
 from agent.config import Settings
+from agent.platform_job import platform_job_requested, run_platform_job
 from agent.service import KafkaAgentService, run_message_file
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="遥感智能分析 Agent")
     parser.add_argument("--once", type=Path, help="离线执行一条 JSON 任务消息，不连接 Kafka")
+    parser.add_argument("--platform-job", action="store_true", help="从平台全局环境变量读取并执行一次任务")
     parser.add_argument("--print-config", action="store_true", help="打印非敏感运行配置")
     args = parser.parse_args()
     settings = Settings.from_env()
@@ -47,6 +50,8 @@ def main() -> int:
         result = run_message_file(args.once, settings)
         print(result.model_dump_json(indent=2))
         return 0 if result.status in {"completed", "needs_input"} else 1
+    if args.platform_job or platform_job_requested(os.environ):
+        return run_platform_job(settings)
     KafkaAgentService(settings).run()
     return 0
 
