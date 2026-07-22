@@ -224,6 +224,54 @@ def test_landcover_plan_reuses_existing_mask_for_explicit_classes(tmp_path: Path
     assert all(not node.depends_on for node in plan.nodes)
 
 
+def test_verified_raster_crs_does_not_block_centerline_plan(tmp_path: Path) -> None:
+    image_path = tmp_path / "georeferenced.tif"
+    data = np.array([[10, 20], [30, 40]], dtype="uint8")
+    with rasterio.open(
+        image_path,
+        "w",
+        driver="GTiff",
+        width=2,
+        height=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4490",
+        transform=from_origin(116, 40, 0.001, 0.001),
+    ) as destination:
+        destination.write(data, 1)
+    settings = Settings(output_root=tmp_path / "output", deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    requirement = "输入影像的CRS未知，中心线使用EPSG:4547，需确认影像实际CRS是否匹配"
+    task = TaskRequest.from_message(
+        {
+            "taskId": "verified-crs",
+            "messageContent": {
+                "prompt": "提取道路中心线",
+                "inputs": [{"id": "input", "uri": str(image_path), "kind": "raster"}],
+                "workflow": {
+                    "name": "verified-crs",
+                    "missing_requirements": [requirement],
+                    "nodes": [
+                        {
+                            "id": "centerline",
+                            "tool": "vector_centerline",
+                            "inputs": {"input": "asset:input"},
+                            "arguments": {"working_crs": "EPSG:4547"},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    assert task.inputs[0].crs == "EPSG:4490"
+    assert not plan.missing_requirements
+    assert "working_crs" not in plan.nodes[0].arguments
+    assert any("无需人工确认" in item for item in plan.assumptions)
+
+
 def test_same_all_class_model_runs_once_per_task(tmp_path: Path) -> None:
     class FakeKubernetesRuntime:
         def __init__(self) -> None:

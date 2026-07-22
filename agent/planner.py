@@ -23,6 +23,7 @@ class Planner:
         self.models = models
 
     def plan(self, task: TaskRequest) -> WorkflowPlan:
+        self._enrich_asset_metadata(task)
         if task.workflow:
             plan = WorkflowPlan.model_validate(task.workflow)
             return self._finalize(task, plan)
@@ -49,6 +50,7 @@ class Planner:
         system = """你是遥感与 GIS 工作流规划器。把用户请求拆成有依赖关系的 DAG，只能使用给定工具。
 输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
+missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
 如果现有原子工具无法完成某个确定性处理步骤，不得伪造工具名；将需求写入 tool_requests，节点中暂不引用它。tool_requests 只用于缺失的处理算法，不用于替代缺失的解译模型、输入数据或业务参数。工具 id 必须以 generated. 开头。
 JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","tool":"...","depends_on":[],"inputs":{"input":"asset:x"},"arguments":{},"title":"..."}],"missing_requirements":[],"assumptions":[],"tool_requests":[{"id":"generated.xxx","title":"...","description":"...","reason":"现有工具为何不足","input_kinds":["vector"],"output_kinds":["vector"],"parameters":{},"requirements":[],"acceptance_tests":["..."]}]}"""
@@ -891,6 +893,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._expand_categorical_model_outputs(task, plan)
+        self._normalize_crs_planning(task, plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -931,6 +934,60 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _enrich_asset_metadata(task: TaskRequest) -> None:
+        """Read lightweight metadata that planners need instead of asking the user to confirm it."""
+        for asset in task.inputs:
+            if asset.crs or asset.kind.value != "raster":
+                continue
+            path = Path(asset.uri)
+            if not path.is_file():
+                continue
+            try:
+                import rasterio
+
+                with rasterio.open(path) as source:
+                    if source.crs:
+                        asset.crs = str(source.crs)
+                    asset.metadata.setdefault("band_count", source.count)
+                    asset.metadata.setdefault("dtypes", list(source.dtypes))
+            except (OSError, ValueError, rasterio.errors.RasterioError):
+                continue
+
+    @staticmethod
+    def _normalize_crs_planning(task: TaskRequest, plan: WorkflowPlan) -> None:
+        centerline_nodes = [node for node in plan.nodes if node.tool in {"vector_centerline", "vector_width_analysis"}]
+        if not centerline_nodes:
+            return
+
+        explicit_working_crs = task.parameters.get("working_crs")
+        for node in centerline_nodes:
+            guessed = node.arguments.get("working_crs")
+            if explicit_working_crs:
+                node.arguments["working_crs"] = explicit_working_crs
+            elif guessed:
+                node.arguments.pop("working_crs", None)
+                plan.assumptions.append(
+                    f"忽略规划器未获用户确认的 working_crs={guessed}；运行时根据成果 CRS 自动选择局部米制投影"
+                )
+
+        verified = [f"{asset.id}={asset.crs}" for asset in task.inputs if asset.crs]
+        if not verified:
+            return
+        confirmation_terms = ("未知", "不明", "确认", "匹配", "unknown", "confirm", "verify")
+        crs_terms = ("crs", "坐标系", "投影")
+        retained: list[str] = []
+        removed: list[str] = []
+        for requirement in plan.missing_requirements:
+            lowered = requirement.lower()
+            if any(term in lowered for term in crs_terms) and any(term in lowered for term in confirmation_terms):
+                removed.append(requirement)
+            else:
+                retained.append(requirement)
+        if removed:
+            plan.missing_requirements = retained
+            plan.assumptions.append(f"已从输入数据读取 CRS（{'、'.join(verified)}），无需人工确认")
 
     def _expand_categorical_model_outputs(self, task: TaskRequest, plan: WorkflowPlan) -> None:
         """Turn registered categorical-mask model outputs into class-specific vectors."""
