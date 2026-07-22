@@ -204,7 +204,12 @@ def vector_smooth(context: ToolContext, inputs: dict[str, Any], arguments: dict[
 
 def vector_merge(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
     gpd, pd, _, _ = _geo_imports()
-    values = inputs.get("inputs") or []
+    # DeepSeek may use either the plural catalog name or the common singular
+    # name with a list value. Accept both message shapes.
+    values = inputs.get("inputs")
+    if values is None:
+        values = inputs.get("input")
+    values = values or []
     if not isinstance(values, list) or len(values) < 2:
         raise ValueError("vector_merge requires at least two inputs")
     frames = [gpd.read_file(_uri(value)) for value in values]

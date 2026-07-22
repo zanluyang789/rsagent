@@ -4,7 +4,7 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.transform import from_origin
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
 from agent.config import Settings
 from agent.models import ModelRegistry, ModelSpec
@@ -133,6 +133,39 @@ def test_adaptive_area_classification_calculates_thresholds_from_features(tmp_pa
     assert result.metrics["n1"]["classification_method"] == "quantile"
     assert result.metrics["n1"]["class_counts"] == {"小型": 1, "中型": 1, "大型": 1}
     assert result.metrics["n1"]["thresholds"][0] < result.metrics["n1"]["thresholds"][1]
+
+
+def test_vector_merge_accepts_singular_input_key_with_a_list(tmp_path: Path) -> None:
+    first = tmp_path / "highest.gpkg"
+    second = tmp_path / "lowest.gpkg"
+    gpd.GeoDataFrame({"kind": ["最高点"]}, geometry=[Point(0, 10)], crs="EPSG:3857").to_file(first, driver="GPKG")
+    gpd.GeoDataFrame({"kind": ["最低点"]}, geometry=[Point(0, 0)], crs="EPSG:3857").to_file(second, driver="GPKG")
+    result = AnalysisAgent(_settings(tmp_path)).handle(
+        {
+            "taskId": "merge-input-alias",
+            "messageContent": {
+                "prompt": "合并最高点和最低点",
+                "inputs": [
+                    {"id": "high", "uri": str(first), "kind": "vector"},
+                    {"id": "low", "uri": str(second), "kind": "vector"},
+                ],
+                "workflow": {
+                    "name": "merge-input-alias",
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "tool": "vector_merge",
+                            "inputs": {"input": ["asset:high", "asset:low"]},
+                            "arguments": {},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed"
+    assert result.metrics["n1"]["feature_count"] == 2
 
 
 def test_roi_folder_is_clipped_before_building_model() -> None:

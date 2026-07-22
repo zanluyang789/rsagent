@@ -3,7 +3,7 @@ from pathlib import Path
 from agent.config import Settings
 from agent.models import ModelRegistry
 from agent.planner import Planner
-from agent.schemas import TaskRequest
+from agent.schemas import TaskRequest, WorkflowPlan
 from agent.tools import build_tool_registry
 
 
@@ -89,3 +89,50 @@ def test_unknown_asset_reference_becomes_missing_requirement() -> None:
     plan = planner().plan(task)
 
     assert any("asset:0" in item and "请上传对应数据后重试" in item for item in plan.missing_requirements)
+
+
+def test_unsolicited_vector_optimization_is_removed_and_dependencies_are_rewired() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "no-optimization-requested",
+            "messageContent": {
+                "prompt": "从多组影像提取建筑和道路并输出矢量",
+                "inputs": [{"id": "image", "uri": "/data/images", "kind": "directory"}],
+            },
+        }
+    )
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "building-road",
+            "nodes": [
+                {"id": "building", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:image"}, "arguments": {"class_value": 1}},
+                {"id": "road", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:image"}, "arguments": {"class_value": 2}},
+                {
+                    "id": "opt_building",
+                    "tool": "model_inference",
+                    "depends_on": ["building"],
+                    "inputs": {"input": "node:building"},
+                    "arguments": {"capability": "building_vector_optimization"},
+                },
+                {
+                    "id": "opt_road",
+                    "tool": "model_inference",
+                    "depends_on": ["road"],
+                    "inputs": {"input": "node:road"},
+                    "arguments": {"capability": "vector_optimization"},
+                },
+                {
+                    "id": "merge",
+                    "tool": "vector_merge",
+                    "depends_on": ["opt_building", "opt_road"],
+                    "inputs": {"input": ["node:opt_building", "node:opt_road"]},
+                },
+            ],
+        }
+    )
+
+    Planner._remove_unsolicited_vector_optimization(task, plan)
+
+    assert [node.id for node in plan.nodes] == ["building", "road", "merge"]
+    assert plan.nodes[-1].inputs["input"] == ["node:building", "node:road"]
+    assert plan.nodes[-1].depends_on == ["building", "road"]

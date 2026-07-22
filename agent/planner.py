@@ -51,7 +51,7 @@ class Planner:
 输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
-用户要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，如果已注册 vector_optimization/building_vector_optimization 模型能力，应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
+只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
 建筑物按面积分为大中小时，用户未给 small_max 和 medium_max 可使用 vector_size_classify 的 quantile 模式，按本批建筑面积 33%/67% 分位数自动确定阈值，不要因此写入 missing_requirements。船只等固定行业口径仍需用户提供阈值。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
 如果现有原子工具无法完成某个确定性处理步骤，不得伪造工具名；将需求写入 tool_requests，节点中暂不引用它。tool_requests 只用于缺失的处理算法，不用于替代缺失的解译模型、输入数据或业务参数。工具 id 必须以 generated. 开头。
@@ -101,10 +101,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         missing: list[str] = []
         assumptions: list[str] = []
         model_capabilities = set(self.models.capabilities())
-        vector_optimization_requested = any(
-            word in prompt
-            for word in ("矢量优化", "优化工具箱", "轮廓优化", "道格拉斯", "douglas", "加强平滑", "平滑效果", "平滑")
-        )
+        vector_optimization_requested = self._vector_optimization_requested(prompt)
 
         def add(tool: str, inputs: dict[str, Any], arguments: dict[str, Any] | None = None, title: str | None = None) -> str:
             node_id = f"n{len(nodes) + 1}"
@@ -923,6 +920,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._expand_categorical_model_outputs(task, plan)
+        self._remove_unsolicited_vector_optimization(task, plan)
         self._normalize_crs_planning(task, plan)
         self._normalize_size_classification(plan)
         self._validate_tools(plan)
@@ -967,6 +965,65 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _vector_optimization_requested(prompt: str) -> bool:
+        lowered = prompt.lower()
+        return any(
+            word in lowered
+            for word in ("矢量优化", "优化工具箱", "轮廓优化", "道格拉斯", "douglas", "加强平滑", "平滑效果", "矢量平滑")
+        )
+
+    @classmethod
+    def _remove_unsolicited_vector_optimization(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Do not let an LLM add optional, expensive vector optimization without user intent."""
+        if task.workflow or cls._vector_optimization_requested(task.prompt):
+            return
+        optimization_capabilities = {"building_vector_optimization", "vector_optimization"}
+        replacements: dict[str, str] = {}
+        removed: set[str] = set()
+        for node in plan.nodes:
+            if node.tool != "model_inference":
+                continue
+            if str(node.arguments.get("capability") or "") not in optimization_capabilities:
+                continue
+            source = node.inputs.get("input")
+            if isinstance(source, str) and (source.startswith("node:") or source.startswith("asset:")):
+                replacements[node.id] = source
+                removed.add(node.id)
+        if not removed:
+            return
+
+        def rewrite(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: rewrite(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, str) and value.startswith("node:"):
+                reference = value.split(":", 1)[1]
+                node_id, separator, selector = reference.partition("#")
+                if node_id in replacements:
+                    replacement = replacements[node_id]
+                    if separator and replacement.startswith("node:"):
+                        return f"{replacement}#{selector}"
+                    return replacement
+            return value
+
+        remaining = [node for node in plan.nodes if node.id not in removed]
+        valid_ids = {node.id for node in remaining}
+        for node in remaining:
+            node.inputs = rewrite(node.inputs)
+            inferred = {
+                value.split(":", 1)[1].partition("#")[0]
+                for value in cls._walk_values(node.inputs)
+                if isinstance(value, str) and value.startswith("node:")
+            }
+            node.depends_on = sorted((set(node.depends_on) - removed) & valid_ids | inferred)
+        plan.nodes = remaining
+        plan.intents = [item for item in plan.intents if "vector_optimization" not in item]
+        plan.assumptions.append(
+            f"用户未明确要求矢量优化，已移除规划器自行添加的节点：{', '.join(sorted(removed))}"
+        )
 
     @staticmethod
     def _normalize_size_classification(plan: WorkflowPlan) -> None:
