@@ -8,9 +8,11 @@ from rasterio.transform import from_origin
 from agent.config import Settings
 from agent.models import ModelRegistry, ModelSpec
 from agent.planner import Planner
-from agent.schemas import AssetKind, TaskRequest
+from agent.registry import ToolContext
+from agent.schemas import Artifact, AssetKind, TaskRequest
 from agent.service import AnalysisAgent
 from agent.tools import build_tool_registry
+from agent.tools.classified_mask import categorical_mask_to_vector
 
 
 def multiclass_spec() -> ModelSpec:
@@ -48,8 +50,54 @@ def test_planner_inserts_class_mask_vectorization() -> None:
     plan = planner.plan(task)
 
     assert [node.tool for node in plan.nodes[:2]] == ["model_inference", "categorical_mask_to_vector"]
+    assert plan.nodes[1].inputs["input"] == "node:n1#artifacts"
     assert plan.nodes[1].arguments["class_value"] == 1
     assert plan.nodes[1].arguments["class_name"] == "建筑"
+
+
+def test_planner_passes_all_multiclass_artifacts_to_explicit_vectorizers() -> None:
+    settings = Settings(output_root=Path("outputs"), deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    task = TaskRequest.from_message(
+        {
+            "taskId": "multi-scene-explicit",
+            "messageContent": {
+                "prompt": "对多景影像分别提取建筑和道路",
+                "inputs": [{"id": "images", "uri": "/data/images", "kind": "directory"}],
+                "workflow": {
+                    "name": "multi-scene-explicit",
+                    "nodes": [
+                        {
+                            "id": "model",
+                            "tool": "model_inference",
+                            "inputs": {"input": "asset:images"},
+                            "arguments": {"capability": "landcover_classification"},
+                        },
+                        {
+                            "id": "building",
+                            "tool": "categorical_mask_to_vector",
+                            "depends_on": ["model"],
+                            "inputs": {"input": "node:model"},
+                            "arguments": {"class_value": 1, "class_name": "建筑"},
+                        },
+                        {
+                            "id": "road",
+                            "tool": "categorical_mask_to_vector",
+                            "depends_on": ["model"],
+                            "inputs": {"input": "node:model"},
+                            "arguments": {"class_value": 2, "class_name": "道路"},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    vectorizers = [node for node in plan.nodes if node.tool == "categorical_mask_to_vector"]
+    assert len(vectorizers) == 2
+    assert all(node.inputs["input"] == "node:model#artifacts" for node in vectorizers)
 
 
 def test_planner_detects_existing_mask_by_raster_content_not_path(tmp_path: Path) -> None:
@@ -341,3 +389,40 @@ def test_categorical_mask_to_vector_extracts_only_requested_value(tmp_path: Path
     output = gpd.read_file(result.artifacts[0].uri)
     assert set(output["class_id"]) == {1}
     assert result.metrics["n1"]["pixel_count"] == 3
+
+
+def test_categorical_mask_to_vector_processes_every_model_raster(tmp_path: Path) -> None:
+    masks: list[Path] = []
+    for index, origin_x in enumerate((0, 100), start=1):
+        mask_path = tmp_path / f"scene_{index}.tif"
+        data = np.array([[0, 1], [1, 0]], dtype="uint8")
+        with rasterio.open(
+            mask_path,
+            "w",
+            driver="GTiff",
+            width=2,
+            height=2,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:3857",
+            transform=from_origin(origin_x, 20, 10, 10),
+        ) as destination:
+            destination.write(data, 1)
+        masks.append(mask_path)
+
+    settings = Settings(output_root=tmp_path / "output", allowed_data_roots=[tmp_path])
+    task = TaskRequest(prompt="提取全部影像中的建筑")
+    context = ToolContext(task=task, output_dir=str(tmp_path / "output"), node_id="buildings", settings=settings)
+    artifacts = [Artifact(id=path.stem, uri=str(path), kind=AssetKind.raster) for path in masks]
+
+    result = categorical_mask_to_vector(
+        context,
+        {"input": artifacts},
+        {"class_value": 1, "class_name": "建筑", "format": "gpkg"},
+    )
+
+    output = gpd.read_file(result.artifacts[0].uri)
+    assert set(output["source"]) == {"scene_1.tif", "scene_2.tif"}
+    assert result.metrics["source_mask_count"] == 2
+    assert result.metrics["pixel_count"] == 4
+    assert sum(item["pixel_count"] for item in result.metrics["per_source"]) == 4

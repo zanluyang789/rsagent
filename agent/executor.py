@@ -167,6 +167,8 @@ class WorkflowExecutor:
             result = results[node_id]
             if selector == "metrics":
                 return result.metrics
+            if selector == "artifacts":
+                return result.artifacts
             if selector.startswith("artifact:"):
                 index = int(selector.split(":", 1)[1])
                 return result.artifacts[index]

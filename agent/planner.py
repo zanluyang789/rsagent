@@ -48,7 +48,7 @@ class Planner:
             for item in self.tools.catalog()
         ]
         system = """你是遥感与 GIS 工作流规划器。把用户请求拆成有依赖关系的 DAG，只能使用给定工具。
-输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
+输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点全部成果使用 node:<节点id>#artifacts，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
@@ -920,6 +920,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._expand_categorical_model_outputs(task, plan)
+        self._preserve_batch_model_artifacts(plan)
         self._remove_unsolicited_vector_optimization(task, plan)
         self._separate_unrequested_class_outputs(task, plan)
         self._normalize_crs_planning(task, plan)
@@ -966,6 +967,21 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _preserve_batch_model_artifacts(plan: WorkflowPlan) -> None:
+        """Pass every classified raster to vectorization instead of only artifact zero."""
+        by_id = {node.id: node for node in plan.nodes}
+        for node in plan.nodes:
+            if node.tool != "categorical_mask_to_vector":
+                continue
+            reference = node.inputs.get("input")
+            if not isinstance(reference, str) or not reference.startswith("node:") or "#" in reference:
+                continue
+            source_id = reference.split(":", 1)[1]
+            source = by_id.get(source_id)
+            if source is not None and source.tool == "model_inference":
+                node.inputs["input"] = f"{reference}#artifacts"
 
     @staticmethod
     def _vector_optimization_requested(prompt: str) -> bool:
