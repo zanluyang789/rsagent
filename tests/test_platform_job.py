@@ -50,6 +50,36 @@ def test_platform_asset_descriptor_resolves_single_shapefile(tmp_path) -> None:
     assert "_platform_missing_requirements" not in message["messageContent"]
 
 
+def test_platform_directory_resolves_single_raster_without_using_folder_name(tmp_path) -> None:
+    raster = tmp_path / "arbitrary-name.tif"
+    raster.touch()
+    message = build_platform_message(
+        {
+            "KAFKA_TASK_ID": "KAFKA_TASKID_333",
+            "DATA_INPUT_DIR1": str(tmp_path),
+            "AGENT_PROMPT": "提取建筑物矢量",
+        }
+    )
+
+    assert message["messageContent"]["DATA_INPUT_DIR1"] == str(raster)
+    assert "_platform_missing_requirements" not in message["messageContent"]
+
+
+def test_platform_mixed_image_and_roi_directory_stays_a_directory(tmp_path) -> None:
+    (tmp_path / "image.tif").touch()
+    (tmp_path / "roi.shp").touch()
+    message = build_platform_message(
+        {
+            "KAFKA_TASK_ID": "KAFKA_TASKID_334",
+            "DATA_INPUT_DIR1": str(tmp_path),
+            "AGENT_PROMPT": "提取 ROI 内的建筑物",
+        }
+    )
+
+    assert message["messageContent"]["DATA_INPUT_DIR1"] == str(tmp_path)
+    assert "_platform_missing_requirements" not in message["messageContent"]
+
+
 def test_missing_platform_input_is_reported_before_execution(tmp_path) -> None:
     missing = tmp_path / "missing"
     message = build_platform_message(

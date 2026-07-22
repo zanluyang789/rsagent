@@ -19,7 +19,7 @@ from .service import AnalysisAgent
 LOGGER = logging.getLogger(__name__)
 PROMPT_ENV_NAMES = ("AGENT_PROMPT", "TASK_PROMPT", "USER_PROMPT", "ANALYSIS_PROMPT", "PROMPT", "QUERY")
 VECTOR_SUFFIXES = {".shp", ".gpkg", ".geojson", ".json"}
-VECTOR_PROMPT_TERMS = ("shp", "shapefile", "矢量", "图斑", "面积字段", "总面积", "拓扑")
+RASTER_SUFFIXES = {".tif", ".tiff", ".img", ".vrt", ".jp2", ".dat", ".bsq"}
 
 
 def _descriptor_path(value: str) -> str:
@@ -49,24 +49,24 @@ def _normalize_platform_input(value: str, prompt: str) -> tuple[str, list[str]]:
         return path_text, [f"平台输入路径不存在或未挂载：{path_text}"]
     if not path.is_dir():
         return str(path), []
-    if not any(term in prompt.lower() for term in VECTOR_PROMPT_TERMS):
-        return str(path), []
     try:
         candidates = sorted(
             item for item in path.rglob("*")
-            if item.is_file() and item.suffix.lower() in VECTOR_SUFFIXES
+            if item.is_file() and item.suffix.lower() in VECTOR_SUFFIXES | RASTER_SUFFIXES
         )
     except OSError as exc:
         return str(path), [f"无法读取平台输入目录 {path}：{exc}"]
-    shapefiles = [item for item in candidates if item.suffix.lower() == ".shp"]
-    if len(shapefiles) == 1:
-        return str(shapefiles[0]), []
-    if len(candidates) == 1:
-        return str(candidates[0]), []
-    if not candidates:
-        return str(path), [f"输入目录中没有找到矢量文件（shp/gpkg/geojson）：{path}"]
-    names = "、".join(str(item.relative_to(path)) for item in candidates[:10])
-    return str(path), [f"输入目录中有多个矢量文件，无法自动选择：{names}；请指定具体文件"]
+    vectors = [item for item in candidates if item.suffix.lower() in VECTOR_SUFFIXES]
+    rasters = [item for item in candidates if item.suffix.lower() in RASTER_SUFFIXES]
+
+    # 平台经常把单个上传文件包装成目录。仅在目录中只有一个可识别的
+    # 矢量或栅格主文件时展开到该文件；混合数据、批量影像和 ROI 目录
+    # 必须整体传给后续规划器/模型，不能依据提示词猜测数据类型。
+    if len(vectors) == 1 and not rasters:
+        return str(vectors[0]), []
+    if len(rasters) == 1 and not vectors:
+        return str(rasters[0]), []
+    return str(path), []
 
 
 def platform_job_requested(env: Mapping[str, str] | None = None) -> bool:

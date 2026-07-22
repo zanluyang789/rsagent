@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -889,7 +890,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         )
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
-        self._expand_categorical_model_outputs(plan)
+        self._expand_categorical_model_outputs(task, plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -931,7 +932,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
 
-    def _expand_categorical_model_outputs(self, plan: WorkflowPlan) -> None:
+    def _expand_categorical_model_outputs(self, task: TaskRequest, plan: WorkflowPlan) -> None:
         """Turn registered categorical-mask model outputs into class-specific vectors."""
         explicit_sources = {
             value.split(":", 1)[1].partition("#")[0]
@@ -942,14 +943,16 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         }
         used_ids = {node.id for node in plan.nodes}
         replacements: dict[str, str] = {}
+        direct_raster_replacements: dict[str, str] = {}
         expanded: list[WorkflowNode] = []
         inserted_ids: set[str] = set()
         for node in plan.nodes:
-            expanded.append(node)
-            if node.tool != "model_inference" or node.id in explicit_sources:
+            if node.tool != "model_inference":
+                expanded.append(node)
                 continue
             capability = str(node.arguments.get("capability") or "")
             if not capability:
+                expanded.append(node)
                 continue
             try:
                 spec = self.models.select(
@@ -959,10 +962,12 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     model_id=str(node.arguments["model_id"]) if node.arguments.get("model_id") else None,
                 )
             except LookupError:
+                expanded.append(node)
                 continue
             class_values = spec.metadata.get("class_values") or {}
             class_config = class_values.get(capability)
             if spec.output_kind.value != "raster" or class_config is None:
+                expanded.append(node)
                 continue
             if isinstance(class_config, dict):
                 class_value = int(class_config["value"])
@@ -970,6 +975,38 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             else:
                 class_value = int(class_config)
                 class_name = capability
+            existing_mask = self._categorical_mask_input(task, node, spec.metadata, plan)
+            if existing_mask is not None:
+                mask_reference, mask_uri = existing_mask
+                if node.id in explicit_sources:
+                    # DeepSeek may already have added the vectorization node. Remove only
+                    # the redundant inference node and point its consumers at the mask.
+                    direct_raster_replacements[node.id] = mask_reference
+                    plan.assumptions.append(
+                        f"输入栅格 {mask_uri} 经内容检查为已分类掩膜；跳过模型 {spec.id} 的重复推理"
+                    )
+                    continue
+                node.tool = "categorical_mask_to_vector"
+                node.inputs = {"input": mask_reference}
+                node.arguments = {
+                    "class_value": class_value,
+                    "class_name": class_name,
+                    "band": int(spec.metadata.get("mask_band", 1)),
+                    "merge_adjacent": True,
+                    "minimum_pixels": int(node.arguments.get("minimum_pixels", 1)),
+                    "format": str(node.arguments.get("vector_format", "gpkg")),
+                }
+                node.title = f"从已有分类掩膜提取{class_name}矢量"
+                node.depends_on = []
+                expanded.append(node)
+                plan.assumptions.append(
+                    f"输入栅格 {mask_uri} 经内容检查为已分类掩膜；跳过模型 {spec.id}，"
+                    f"{class_name}使用像元值 {class_value} 矢量化"
+                )
+                continue
+            expanded.append(node)
+            if node.id in explicit_sources:
+                continue
             vector_id = f"{node.id}_class_{class_value}"
             suffix = 2
             while vector_id in used_ids:
@@ -998,7 +1035,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             plan.assumptions.append(
                 f"模型 {spec.id} 输出全分类掩膜；{class_name}使用像元值 {class_value} 矢量化"
             )
-        if not replacements:
+        if not replacements and not direct_raster_replacements:
             return
 
         def rewrite(value: Any) -> Any:
@@ -1008,10 +1045,13 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 return [rewrite(item) for item in value]
             if isinstance(value, str) and value.startswith("node:") and "#" not in value:
                 node_id = value.split(":", 1)[1]
+                if node_id in direct_raster_replacements:
+                    return direct_raster_replacements[node_id]
                 if node_id in replacements:
                     return f"node:{replacements[node_id]}"
             return value
 
+        valid_ids = {node.id for node in expanded}
         for node in expanded:
             if node.id in inserted_ids:
                 continue
@@ -1021,8 +1061,88 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 for value in self._walk_values(node.inputs)
                 if isinstance(value, str) and value.startswith("node:")
             }
-            node.depends_on = sorted(set(node.depends_on) | inferred)
+            node.depends_on = sorted((set(node.depends_on) & valid_ids) | inferred)
         plan.nodes = expanded
+
+    @staticmethod
+    def _categorical_mask_input(
+        task: TaskRequest,
+        node: WorkflowNode,
+        metadata: dict[str, Any],
+        plan: WorkflowPlan,
+    ) -> tuple[str, str] | None:
+        """Return an asset reference only when raster content matches the registered class domain."""
+        class_values = metadata.get("class_values") or {}
+        known_values: set[int] = set()
+        for config in class_values.values():
+            try:
+                known_values.add(int(config["value"] if isinstance(config, dict) else config))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not known_values:
+            return None
+
+        assets = {asset.id: asset for asset in task.inputs}
+        nodes = {item.id: item for item in plan.nodes}
+
+        def asset_references(value: Any, visited: set[str] | None = None) -> list[str]:
+            seen = visited or set()
+            references: list[str] = []
+            for item in Planner._walk_values(value):
+                if not isinstance(item, str):
+                    continue
+                if item.startswith("asset:"):
+                    references.append(item)
+                    continue
+                if not item.startswith("node:"):
+                    continue
+                source_id = item.split(":", 1)[1].partition("#")[0]
+                source = nodes.get(source_id)
+                if source is None or source.id in seen or source.tool != "inspect_asset":
+                    continue
+                references.extend(asset_references(source.inputs, seen | {source.id}))
+            return references
+
+        references = list(dict.fromkeys(asset_references(node.inputs)))
+        for reference in references:
+            asset_id = reference.split(":", 1)[1]
+            asset = assets.get(asset_id)
+            if asset is None or asset.kind.value != "raster":
+                continue
+            explicitly_classified = bool(
+                task.parameters.get("input_is_classified_mask")
+                or asset.metadata.get("categorical_mask")
+                or asset.metadata.get("is_classified_mask")
+            )
+            if explicitly_classified:
+                return reference, asset.uri
+            path = Path(asset.uri)
+            if not path.is_file():
+                continue
+            try:
+                import numpy as np
+                import rasterio
+                from rasterio.enums import Resampling
+
+                with rasterio.open(path) as source:
+                    if source.count != 1 or not np.issubdtype(np.dtype(source.dtypes[0]), np.integer):
+                        continue
+                    scale = min(1.0, 1024.0 / max(source.width, source.height))
+                    height = max(1, int(round(source.height * scale)))
+                    width = max(1, int(round(source.width * scale)))
+                    sample = source.read(
+                        1,
+                        out_shape=(height, width),
+                        masked=True,
+                        resampling=Resampling.nearest,
+                    )
+                values = {int(value) for value in np.unique(sample.compressed())}
+            except (OSError, ValueError, TypeError, rasterio.errors.RasterioError):
+                continue
+            allowed_values = known_values | {0}
+            if values and values <= allowed_values and values & known_values:
+                return reference, asset.uri
+        return None
 
     @staticmethod
     def _primary_vector(task: TaskRequest) -> str | None:

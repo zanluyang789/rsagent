@@ -52,6 +52,119 @@ def test_planner_inserts_class_mask_vectorization() -> None:
     assert plan.nodes[1].arguments["class_name"] == "建筑"
 
 
+def test_planner_detects_existing_mask_by_raster_content_not_path(tmp_path: Path) -> None:
+    mask_path = tmp_path / "ordinary-raster-name.tif"
+    data = np.array([[0, 1, 1], [0, 2, 1], [4, 4, 0]], dtype="uint8")
+    with rasterio.open(
+        mask_path,
+        "w",
+        driver="GTiff",
+        width=3,
+        height=3,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=from_origin(0, 30, 10, 10),
+    ) as destination:
+        destination.write(data, 1)
+    settings = Settings(output_root=tmp_path / "output", deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    task = TaskRequest.from_message(
+        {
+            "taskId": "existing-mask",
+            "messageContent": {
+                "prompt": "提取建筑物",
+                "inputs": [{"id": "input", "uri": str(mask_path), "kind": "raster"}],
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    assert [node.tool for node in plan.nodes] == ["categorical_mask_to_vector"]
+    assert plan.nodes[0].inputs["input"] == "asset:input"
+    assert plan.nodes[0].arguments["class_value"] == 1
+    assert any("经内容检查为已分类掩膜" in item for item in plan.assumptions)
+
+
+def test_planner_does_not_treat_single_band_optical_image_as_mask(tmp_path: Path) -> None:
+    image_path = tmp_path / "single-band-optical.tif"
+    data = np.array([[10, 20, 30], [40, 50, 60], [70, 80, 90]], dtype="uint8")
+    with rasterio.open(
+        image_path,
+        "w",
+        driver="GTiff",
+        width=3,
+        height=3,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=from_origin(0, 30, 10, 10),
+    ) as destination:
+        destination.write(data, 1)
+    settings = Settings(output_root=tmp_path / "output", deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    task = TaskRequest.from_message(
+        {
+            "taskId": "raw-optical",
+            "messageContent": {
+                "prompt": "提取建筑物",
+                "inputs": [{"id": "input", "uri": str(image_path), "kind": "raster"}],
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    assert [node.tool for node in plan.nodes[:2]] == ["model_inference", "categorical_mask_to_vector"]
+
+
+def test_planner_traces_existing_mask_through_inspection_node(tmp_path: Path) -> None:
+    mask_path = tmp_path / "checked-before-use.tif"
+    data = np.array([[0, 1], [4, 0]], dtype="uint8")
+    with rasterio.open(
+        mask_path,
+        "w",
+        driver="GTiff",
+        width=2,
+        height=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=from_origin(0, 20, 10, 10),
+    ) as destination:
+        destination.write(data, 1)
+    settings = Settings(output_root=tmp_path / "output", deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    task = TaskRequest.from_message(
+        {
+            "taskId": "inspected-mask",
+            "messageContent": {
+                "prompt": "提取建筑物",
+                "inputs": [{"id": "input", "uri": str(mask_path), "kind": "raster"}],
+                "workflow": {
+                    "name": "inspected-mask",
+                    "nodes": [
+                        {"id": "n1", "tool": "inspect_asset", "inputs": {"input": "asset:input"}},
+                        {
+                            "id": "n2",
+                            "tool": "model_inference",
+                            "depends_on": ["n1"],
+                            "inputs": {"input": "node:n1"},
+                            "arguments": {"capability": "building_instance_segmentation"},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    assert [item.tool for item in plan.nodes] == ["inspect_asset", "categorical_mask_to_vector"]
+    assert plan.nodes[1].inputs["input"] == "asset:input"
+
+
 def test_same_all_class_model_runs_once_per_task(tmp_path: Path) -> None:
     class FakeKubernetesRuntime:
         def __init__(self) -> None:
