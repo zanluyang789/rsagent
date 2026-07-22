@@ -154,8 +154,8 @@ def test_unrequested_building_road_merge_becomes_separate_exports() -> None:
             "nodes": [
                 {"id": "building", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:mask"}, "arguments": {"class_value": 1, "class_name": "建筑"}},
                 {"id": "road", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:mask"}, "arguments": {"class_value": 2, "class_name": "道路"}},
-                {"id": "merge", "tool": "vector_merge", "depends_on": ["building", "road"], "inputs": {"input": ["node:building", "node:road"]}},
-                {"id": "export", "tool": "vector_export", "depends_on": ["merge"], "inputs": {"input": "node:merge"}, "arguments": {"format": "shp"}},
+                {"id": "merge", "tool": "vector_merge", "depends_on": ["building", "road"], "inputs": {"input": ["node:building#artifacts", "node:road#artifacts"]}},
+                {"id": "export", "tool": "vector_export", "depends_on": ["merge"], "inputs": {"input": "node:merge#artifacts"}, "arguments": {"format": "shp"}},
             ],
         }
     )
@@ -170,3 +170,21 @@ def test_unrequested_building_road_merge_becomes_separate_exports() -> None:
     ]
     assert plan.nodes[2].inputs["input"] == "node:building"
     assert plan.nodes[3].inputs["input"] == "node:road"
+
+
+def test_artifact_lists_are_limited_to_batch_aware_tools() -> None:
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "artifact-selectors",
+            "nodes": [
+                {"id": "model", "tool": "model_inference", "inputs": {"input": "asset:images"}, "arguments": {"capability": "landcover_classification"}},
+                {"id": "building", "tool": "categorical_mask_to_vector", "depends_on": ["model"], "inputs": {"input": "node:model#artifacts"}, "arguments": {"class_value": 1}},
+                {"id": "export", "tool": "vector_export", "depends_on": ["building"], "inputs": {"input": "node:building#artifacts"}, "arguments": {"format": "shp"}},
+            ],
+        }
+    )
+
+    Planner._normalize_single_artifact_inputs(plan)
+
+    assert plan.nodes[1].inputs["input"] == "node:model#artifacts"
+    assert plan.nodes[2].inputs["input"] == "node:building"

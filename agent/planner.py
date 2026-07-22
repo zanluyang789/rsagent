@@ -48,7 +48,7 @@ class Planner:
             for item in self.tools.catalog()
         ]
         system = """你是遥感与 GIS 工作流规划器。把用户请求拆成有依赖关系的 DAG，只能使用给定工具。
-输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点全部成果使用 node:<节点id>#artifacts，引用节点指标使用 node:<节点id>#metrics。
+输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
@@ -923,6 +923,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         self._preserve_batch_model_artifacts(plan)
         self._remove_unsolicited_vector_optimization(task, plan)
         self._separate_unrequested_class_outputs(task, plan)
+        self._normalize_single_artifact_inputs(plan)
         self._normalize_crs_planning(task, plan)
         self._normalize_size_classification(plan)
         self._validate_tools(plan)
@@ -982,6 +983,24 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             source = by_id.get(source_id)
             if source is not None and source.tool == "model_inference":
                 node.inputs["input"] = f"{reference}#artifacts"
+
+    @classmethod
+    def _normalize_single_artifact_inputs(cls, plan: WorkflowPlan) -> None:
+        """Only batch-aware tools may receive a list from the artifacts selector."""
+        batch_aware_tools = {"categorical_mask_to_vector"}
+
+        def rewrite(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: rewrite(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, str) and value.startswith("node:") and value.endswith("#artifacts"):
+                return value.removesuffix("#artifacts")
+            return value
+
+        for node in plan.nodes:
+            if node.tool not in batch_aware_tools:
+                node.inputs = rewrite(node.inputs)
 
     @staticmethod
     def _vector_optimization_requested(prompt: str) -> bool:
@@ -1099,7 +1118,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             separated.extend(str(source.arguments.get("class_name") or source.id) for source in sources if source is not None)
             for consumer in consumers:
                 exports: list[WorkflowNode] = []
-                for source, reference in zip(sources, references):
+                for source in sources:
                     assert source is not None
                     base = f"{consumer.id}_{source.id}"
                     export_id = base
@@ -1114,7 +1133,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                             id=export_id,
                             tool="vector_export",
                             depends_on=[source.id],
-                            inputs={"input": reference},
+                            inputs={"input": f"node:{source.id}"},
                             arguments=dict(consumer.arguments),
                             title=f"分别导出{class_name}矢量",
                         )
