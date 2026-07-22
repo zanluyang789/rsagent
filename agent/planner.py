@@ -52,6 +52,7 @@ class Planner:
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 用户要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，如果已注册 vector_optimization/building_vector_optimization 模型能力，应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
+建筑物按面积分为大中小时，用户未给 small_max 和 medium_max 可使用 vector_size_classify 的 quantile 模式，按本批建筑面积 33%/67% 分位数自动确定阈值，不要因此写入 missing_requirements。船只等固定行业口径仍需用户提供阈值。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
 如果现有原子工具无法完成某个确定性处理步骤，不得伪造工具名；将需求写入 tool_requests，节点中暂不引用它。tool_requests 只用于缺失的处理算法，不用于替代缺失的解译模型、输入数据或业务参数。工具 id 必须以 generated. 开头。
 JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","tool":"...","depends_on":[],"inputs":{"input":"asset:x"},"arguments":{},"title":"..."}],"missing_requirements":[],"assumptions":[],"tool_requests":[{"id":"generated.xxx","title":"...","description":"...","reason":"现有工具为何不足","input_kinds":["vector"],"output_kinds":["vector"],"parameters":{},"requirements":[],"acceptance_tests":["..."]}]}"""
@@ -376,24 +377,34 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 thresholds = task.parameters.get("building_size_thresholds") or task.parameters.get("size_thresholds") or []
                 small_max = task.parameters.get("building_small_max_area", task.parameters.get("small_max", thresholds[0] if len(thresholds) > 0 else None))
                 medium_max = task.parameters.get("building_medium_max_area", task.parameters.get("medium_max", thresholds[1] if len(thresholds) > 1 else None))
-                if small_max is None or medium_max is None:
+                if (small_max is None) != (medium_max is None):
                     missing.append(
-                        "建筑物大中小分级需要面积阈值 building_small_max_area、building_medium_max_area（平方米）；"
-                        "智能体不会自行猜测业务分级标准"
+                        "建筑物固定阈值分类必须同时提供 building_small_max_area 和 building_medium_max_area（平方米）"
                     )
                 else:
+                    classify_arguments: dict[str, Any] = {
+                        "measure": "area",
+                        "field": "size_cls",
+                        "value_field": "area_m2",
+                        "measure_crs": task.parameters.get("area_crs"),
+                        "format": "shp",
+                    }
+                    if small_max is None:
+                        classify_arguments.update(
+                            classification_method="quantile",
+                            quantiles=task.parameters.get("building_size_quantiles", [1 / 3, 2 / 3]),
+                        )
+                        assumptions.append("未提供建筑面积阈值，按本批建筑面积的33%和67%分位数自动划分大、中、小三类")
+                    else:
+                        classify_arguments.update(
+                            classification_method="fixed",
+                            small_max=small_max,
+                            medium_max=medium_max,
+                        )
                     classify_node = add(
                         "vector_size_classify",
                         {"input": building_result},
-                        {
-                            "measure": "area",
-                            "small_max": small_max,
-                            "medium_max": medium_max,
-                            "field": "size_cls",
-                            "value_field": "area_m2",
-                            "measure_crs": task.parameters.get("area_crs"),
-                            "format": "shp",
-                        },
+                        classify_arguments,
                         "建筑物面积大中小分级并输出 Shapefile",
                     )
                     building_result = f"node:{classify_node}"
@@ -913,6 +924,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._expand_categorical_model_outputs(task, plan)
         self._normalize_crs_planning(task, plan)
+        self._normalize_size_classification(plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -949,10 +961,42 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             elif node.tool == "vector_size_classify" and (
                 node.arguments.get("small_max") is None or node.arguments.get("medium_max") is None
             ):
-                plan.missing_requirements.append("尺寸分类节点缺少 small_max 或 medium_max")
+                method = str(node.arguments.get("classification_method") or "fixed").lower()
+                if method not in {"auto", "adaptive", "quantile"}:
+                    plan.missing_requirements.append("固定阈值尺寸分类节点缺少 small_max 或 medium_max")
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _normalize_size_classification(plan: WorkflowPlan) -> None:
+        automatic_nodes: list[str] = []
+        for node in plan.nodes:
+            if node.tool != "vector_size_classify" or str(node.arguments.get("measure", "")).lower() != "area":
+                continue
+            small_max = node.arguments.get("small_max")
+            medium_max = node.arguments.get("medium_max")
+            if small_max is None and medium_max is None:
+                node.arguments.pop("small_max", None)
+                node.arguments.pop("medium_max", None)
+                node.arguments.setdefault("classification_method", "quantile")
+                node.arguments.setdefault("quantiles", [1 / 3, 2 / 3])
+                automatic_nodes.append(node.id)
+        if not automatic_nodes:
+            return
+        retained: list[str] = []
+        for requirement in plan.missing_requirements:
+            lowered = requirement.lower()
+            mentions_threshold = any(term in lowered for term in ("small_max", "medium_max", "面积阈值", "分类阈值"))
+            is_building_threshold = mentions_threshold and any(
+                term in requirement for term in ("建筑", "面积", "尺寸分类节点")
+            )
+            if not is_building_threshold:
+                retained.append(requirement)
+        plan.missing_requirements = retained
+        plan.assumptions.append(
+            f"节点 {', '.join(automatic_nodes)} 未提供建筑面积阈值，按本批面积33%和67%分位数自动分类"
+        )
 
     @staticmethod
     def _enrich_asset_metadata(task: TaskRequest) -> None:

@@ -55,15 +55,12 @@ def vector_area_ratio(context: ToolContext, inputs: dict[str, Any], arguments: d
 
 
 def vector_size_classify(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
-    gpd, _, _, _ = _geo_imports()
+    gpd, pd, _, _ = _geo_imports()
     gdf = gpd.read_file(_uri(inputs["input"]))
     measure = str(arguments.get("measure", "length"))
-    small_max = float(arguments["small_max"])
-    medium_max = float(arguments["medium_max"])
+    method = str(arguments.get("classification_method") or "fixed").lower()
     field = str(arguments.get("field", "size_cls"))
     value_field = str(arguments.get("value_field", "size_val"))
-    if small_max >= medium_max:
-        raise ValueError("small_max must be less than medium_max")
     if gdf.crs is None:
         raise ValueError("尺寸分类输入缺少 CRS")
     working_crs = arguments.get("measure_crs") or (gdf.estimate_utm_crs() if gdf.crs.is_geographic else gdf.crs)
@@ -80,6 +77,34 @@ def vector_size_classify(context: ToolContext, inputs: dict[str, Any], arguments
     else:
         values = measured.geometry.length
         unit = "m"
+    valid_values = pd.Series([float(value) for value in values if pd.notna(value) and math.isfinite(float(value))])
+    if valid_values.empty:
+        raise ValueError("尺寸分类没有可用于计算阈值的有效要素")
+
+    automatic = method in {"auto", "adaptive", "quantile"} or (
+        arguments.get("small_max") is None and arguments.get("medium_max") is None
+    )
+    quantiles = arguments.get("quantiles") or [1 / 3, 2 / 3]
+    if automatic:
+        if not isinstance(quantiles, (list, tuple)) or len(quantiles) != 2:
+            raise ValueError("quantiles must contain two values")
+        lower_q, upper_q = float(quantiles[0]), float(quantiles[1])
+        if not 0 < lower_q < upper_q < 1:
+            raise ValueError("quantiles must satisfy 0 < lower < upper < 1")
+        small_max = float(valid_values.quantile(lower_q))
+        medium_max = float(valid_values.quantile(upper_q))
+        if small_max >= medium_max:
+            epsilon = max(abs(small_max) * 1e-9, 1e-9)
+            medium_max = small_max + epsilon
+        method = "quantile"
+    else:
+        if arguments.get("small_max") is None or arguments.get("medium_max") is None:
+            raise ValueError("fixed size classification requires small_max and medium_max")
+        small_max = float(arguments["small_max"])
+        medium_max = float(arguments["medium_max"])
+        if small_max >= medium_max:
+            raise ValueError("small_max must be less than medium_max")
+        lower_q, upper_q = None, None
     classes = values.apply(lambda value: "小型" if value < small_max else ("中型" if value < medium_max else "大型"))
     gdf[field] = classes.to_numpy()
     gdf[value_field] = values.to_numpy()
@@ -89,9 +114,30 @@ def vector_size_classify(context: ToolContext, inputs: dict[str, Any], arguments
     packaged = _package_shapefile(output)
     if packaged:
         artifacts.append(packaged)
+    class_counts = {str(key): int(value) for key, value in classes.value_counts().items()}
+    warnings: list[str] = []
+    if automatic and len(class_counts) < 3:
+        warnings.append("面积值存在大量重复或样本过少，自动分位数阈值未形成完整的三类")
+    metrics: dict[str, Any] = {
+        "class_counts": class_counts,
+        "measure": measure,
+        "unit": unit,
+        "thresholds": [small_max, medium_max],
+        "classification_method": method,
+        "measure_statistics": {
+            "count": int(valid_values.size),
+            "minimum": float(valid_values.min()),
+            "maximum": float(valid_values.max()),
+            "mean": float(valid_values.mean()),
+            "median": float(valid_values.median()),
+        },
+    }
+    if automatic:
+        metrics["quantiles"] = [lower_q, upper_q]
     return ToolResult(
         artifacts=artifacts,
-        metrics={"class_counts": {str(key): int(value) for key, value in classes.value_counts().items()}, "measure": measure, "unit": unit, "thresholds": [small_max, medium_max]},
+        metrics=metrics,
+        warnings=warnings,
     )
 
 

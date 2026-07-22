@@ -43,6 +43,98 @@ def test_building_size_workflow_outputs_shp_and_stats() -> None:
     assert classify.arguments["format"] == "shp"
 
 
+def test_building_size_workflow_uses_adaptive_area_thresholds_when_omitted() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "building-size-auto",
+            "messageContent": {
+                "prompt": "提取建筑物，按大中小分类并统计数量",
+                "inputs": [{"id": "optical", "uri": "/data/jiexiu.tif", "role": "optical", "kind": "raster"}],
+            },
+        }
+    )
+
+    plan = planner_with("building_instance_segmentation").plan(task)
+    classify = next(node for node in plan.nodes if node.tool == "vector_size_classify")
+
+    assert not plan.missing_requirements
+    assert classify.arguments["classification_method"] == "quantile"
+    assert classify.arguments["quantiles"] == [1 / 3, 2 / 3]
+    assert "small_max" not in classify.arguments
+    assert "medium_max" not in classify.arguments
+
+
+def test_deepseek_empty_building_thresholds_are_normalized_to_quantiles() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "normalize-building-thresholds",
+            "messageContent": {
+                "prompt": "建筑物按面积大中小分类",
+                "inputs": [{"id": "building", "uri": "/data/building.shp", "kind": "vector"}],
+                "workflow": {
+                    "name": "adaptive-building-size",
+                    "missing_requirements": [
+                        "建筑大中小分类的面积阈值（small_max 和 medium_max）未提供，需业务方确定",
+                        "尺寸分类节点缺少 small_max 或 medium_max",
+                    ],
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "tool": "vector_size_classify",
+                            "inputs": {"input": "asset:building"},
+                            "arguments": {
+                                "measure": "area",
+                                "small_max": None,
+                                "medium_max": None,
+                                "field": "size_cls",
+                            },
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner_with().plan(task)
+
+    assert not plan.missing_requirements
+    assert plan.nodes[0].arguments["classification_method"] == "quantile"
+
+
+def test_adaptive_area_classification_calculates_thresholds_from_features(tmp_path: Path) -> None:
+    source = tmp_path / "adaptive-buildings.gpkg"
+    gpd.GeoDataFrame(
+        {"id": [1, 2, 3]},
+        geometry=[box(0, 0, 10, 10), box(20, 0, 40, 25), box(50, 0, 100, 40)],
+        crs="EPSG:3857",
+    ).to_file(source, driver="GPKG")
+    result = AnalysisAgent(_settings(tmp_path)).handle(
+        {
+            "taskId": "adaptive-area-execution",
+            "messageContent": {
+                "prompt": "自动建筑面积分类",
+                "inputs": [{"id": "building", "uri": str(source), "kind": "vector"}],
+                "workflow": {
+                    "name": "adaptive-area-execution",
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "tool": "vector_size_classify",
+                            "inputs": {"input": "asset:building"},
+                            "arguments": {"measure": "area", "classification_method": "quantile", "format": "shp"},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed"
+    assert result.metrics["n1"]["classification_method"] == "quantile"
+    assert result.metrics["n1"]["class_counts"] == {"小型": 1, "中型": 1, "大型": 1}
+    assert result.metrics["n1"]["thresholds"][0] < result.metrics["n1"]["thresholds"][1]
+
+
 def test_roi_folder_is_clipped_before_building_model() -> None:
     task = TaskRequest.from_message(
         {
