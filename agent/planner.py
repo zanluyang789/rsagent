@@ -921,6 +921,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._expand_categorical_model_outputs(task, plan)
         self._remove_unsolicited_vector_optimization(task, plan)
+        self._separate_unrequested_class_outputs(task, plan)
         self._normalize_crs_planning(task, plan)
         self._normalize_size_classification(plan)
         self._validate_tools(plan)
@@ -1023,6 +1024,98 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.intents = [item for item in plan.intents if "vector_optimization" not in item]
         plan.assumptions.append(
             f"用户未明确要求矢量优化，已移除规划器自行添加的节点：{', '.join(sorted(removed))}"
+        )
+
+    @classmethod
+    def _separate_unrequested_class_outputs(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Keep different interpreted classes as separate layers unless the user asks to merge them."""
+        if task.workflow or "合并" in task.prompt:
+            return
+        by_id = {node.id: node for node in plan.nodes}
+        used_ids = set(by_id)
+        removals: set[str] = set()
+        replacements: dict[str, list[WorkflowNode]] = {}
+        separated: list[str] = []
+
+        for merge in plan.nodes:
+            if merge.tool != "vector_merge":
+                continue
+            values = merge.inputs.get("inputs")
+            if values is None:
+                values = merge.inputs.get("input")
+            if not isinstance(values, list) or len(values) < 2:
+                continue
+            references = [value for value in values if isinstance(value, str) and value.startswith("node:")]
+            sources = [by_id.get(value.split(":", 1)[1].partition("#")[0]) for value in references]
+            if len(sources) != len(values) or any(source is None or source.tool != "categorical_mask_to_vector" for source in sources):
+                continue
+            class_values = {source.arguments.get("class_value") for source in sources if source is not None}
+            if len(class_values) < 2:
+                continue
+
+            consumers = [
+                node
+                for node in plan.nodes
+                if node.id != merge.id
+                and any(
+                    isinstance(value, str)
+                    and value.startswith(f"node:{merge.id}")
+                    for value in cls._walk_values(node.inputs)
+                )
+            ]
+            if any(consumer.tool != "vector_export" for consumer in consumers):
+                continue
+            consumer_ids = {consumer.id for consumer in consumers}
+            if any(
+                node.id not in consumer_ids | {merge.id}
+                and any(
+                    isinstance(value, str)
+                    and value.split(":", 1)[1].partition("#")[0] in consumer_ids
+                    for value in cls._walk_values(node.inputs)
+                    if isinstance(value, str) and value.startswith("node:")
+                )
+                for node in plan.nodes
+            ):
+                continue
+
+            removals.add(merge.id)
+            removals.update(consumer_ids)
+            separated.extend(str(source.arguments.get("class_name") or source.id) for source in sources if source is not None)
+            for consumer in consumers:
+                exports: list[WorkflowNode] = []
+                for source, reference in zip(sources, references):
+                    assert source is not None
+                    base = f"{consumer.id}_{source.id}"
+                    export_id = base
+                    suffix = 2
+                    while export_id in used_ids:
+                        export_id = f"{base}_{suffix}"
+                        suffix += 1
+                    used_ids.add(export_id)
+                    class_name = str(source.arguments.get("class_name") or source.id)
+                    exports.append(
+                        WorkflowNode(
+                            id=export_id,
+                            tool="vector_export",
+                            depends_on=[source.id],
+                            inputs={"input": reference},
+                            arguments=dict(consumer.arguments),
+                            title=f"分别导出{class_name}矢量",
+                        )
+                    )
+                replacements[consumer.id] = exports
+
+        if not removals:
+            return
+        rewritten: list[WorkflowNode] = []
+        for node in plan.nodes:
+            if node.id in replacements:
+                rewritten.extend(replacements[node.id])
+            elif node.id not in removals:
+                rewritten.append(node)
+        plan.nodes = rewritten
+        plan.assumptions.append(
+            f"用户未要求合并不同地物类别，已分别保留并导出：{', '.join(dict.fromkeys(separated))}"
         )
 
     @staticmethod

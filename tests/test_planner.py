@@ -136,3 +136,37 @@ def test_unsolicited_vector_optimization_is_removed_and_dependencies_are_rewired
     assert [node.id for node in plan.nodes] == ["building", "road", "merge"]
     assert plan.nodes[-1].inputs["input"] == ["node:building", "node:road"]
     assert plan.nodes[-1].depends_on == ["building", "road"]
+
+
+def test_unrequested_building_road_merge_becomes_separate_exports() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "separate-classes",
+            "messageContent": {
+                "prompt": "从多组影像提取建筑和道路并输出矢量",
+                "inputs": [{"id": "mask", "uri": "/data/mask.tif", "kind": "raster"}],
+            },
+        }
+    )
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "separate-classes",
+            "nodes": [
+                {"id": "building", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:mask"}, "arguments": {"class_value": 1, "class_name": "建筑"}},
+                {"id": "road", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:mask"}, "arguments": {"class_value": 2, "class_name": "道路"}},
+                {"id": "merge", "tool": "vector_merge", "depends_on": ["building", "road"], "inputs": {"input": ["node:building", "node:road"]}},
+                {"id": "export", "tool": "vector_export", "depends_on": ["merge"], "inputs": {"input": "node:merge"}, "arguments": {"format": "shp"}},
+            ],
+        }
+    )
+
+    Planner._separate_unrequested_class_outputs(task, plan)
+
+    assert [node.tool for node in plan.nodes] == [
+        "categorical_mask_to_vector",
+        "categorical_mask_to_vector",
+        "vector_export",
+        "vector_export",
+    ]
+    assert plan.nodes[2].inputs["input"] == "node:building"
+    assert plan.nodes[3].inputs["input"] == "node:road"
