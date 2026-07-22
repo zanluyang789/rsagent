@@ -51,6 +51,7 @@ class Planner:
 输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
+用户要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，如果已注册 vector_optimization/building_vector_optimization 模型能力，应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
 如果现有原子工具无法完成某个确定性处理步骤，不得伪造工具名；将需求写入 tool_requests，节点中暂不引用它。tool_requests 只用于缺失的处理算法，不用于替代缺失的解译模型、输入数据或业务参数。工具 id 必须以 generated. 开头。
 JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","tool":"...","depends_on":[],"inputs":{"input":"asset:x"},"arguments":{},"title":"..."}],"missing_requirements":[],"assumptions":[],"tool_requests":[{"id":"generated.xxx","title":"...","description":"...","reason":"现有工具为何不足","input_kinds":["vector"],"output_kinds":["vector"],"parameters":{},"requirements":[],"acceptance_tests":["..."]}]}"""
@@ -98,6 +99,11 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         intents: list[str] = []
         missing: list[str] = []
         assumptions: list[str] = []
+        model_capabilities = set(self.models.capabilities())
+        vector_optimization_requested = any(
+            word in prompt
+            for word in ("矢量优化", "优化工具箱", "轮廓优化", "道格拉斯", "douglas", "加强平滑", "平滑效果", "平滑")
+        )
 
         def add(tool: str, inputs: dict[str, Any], arguments: dict[str, Any] | None = None, title: str | None = None) -> str:
             node_id = f"n{len(nodes) + 1}"
@@ -137,13 +143,26 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 current_vector = f"node:{node_id}"
             else:
                 missing.append("拓扑检查需要矢量输入")
-        if "平滑" in prompt:
-            intents.append("vector_smoothing")
-            if current_vector:
+        if vector_optimization_requested and current_vector:
+            intents.append("vector_optimization")
+            if "vector_optimization" in model_capabilities:
+                node_id = add(
+                    "model_inference",
+                    {"input": current_vector},
+                    {"capability": "vector_optimization", **task.parameters},
+                    "调用道格拉斯-普克矢量优化工具箱",
+                )
+                current_vector = f"node:{node_id}"
+                intents.append("vector_optimization_toolbox")
+                assumptions.append("矢量优化使用工具箱默认参数：容差10米、填洞、过滤100平方米以下图斑")
+            else:
                 node_id = add("vector_smooth", {"input": current_vector}, task.parameters, "矢量平滑")
                 current_vector = f"node:{node_id}"
-            else:
-                missing.append("矢量平滑需要矢量输入")
+                assumptions.append("未注册外部矢量优化工具箱，已使用内置矢量平滑")
+        elif vector_optimization_requested and not (raster_ids or directory_ids):
+            intents.append("vector_optimization")
+            if not current_vector:
+                missing.append("矢量优化需要上传一个 Shapefile、GeoPackage 或 GeoJSON 矢量文件")
         if "缓冲区" in prompt and any(word in prompt for word in ("去除", "套", "范围内", "以外")):
             intents.append("vector_overlay")
             mask_id = self._mask_vector(task, primary_vector)
@@ -397,9 +416,9 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     assumptions.append("未注册外部密度图工具箱，已使用内置高斯核密度渲染工具")
                     intents.append("building_density_render_builtin")
 
-            wants_vector_optimization = "矢量优化" in prompt or ("优化工具箱" in prompt and "矢量" in prompt)
+            wants_vector_optimization = vector_optimization_requested
             if wants_vector_optimization:
-                if "building_vector_optimization" in set(self.models.capabilities()):
+                if "building_vector_optimization" in model_capabilities:
                     optimize_node = add(
                         "model_inference",
                         {"input": building_result},
@@ -686,13 +705,13 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 intents.append("vegetation_height_strata")
 
         # 林地、水体使用通用矢量优化 capability；未注册时回退到内置修复和平滑。
-        if "矢量优化" in prompt:
+        if vector_optimization_requested:
             for capability, label in (("forest_segmentation", "林地"), ("water_body_segmentation", "水体")):
                 source_node = capability_nodes.get(capability)
                 if not source_node:
                     continue
                 result_ref = f"node:{source_node}"
-                if "vector_optimization" in set(self.models.capabilities()):
+                if "vector_optimization" in model_capabilities:
                     optimized = add(
                         "model_inference",
                         {"input": result_ref},

@@ -88,7 +88,7 @@ class ModelRegistry:
                 "output_kind": spec.output_kind.value,
                 "metadata": {
                     key: spec.metadata[key]
-                    for key in ("mask_band", "class_values")
+                    for key in ("mask_band", "class_values", "algorithm", "defaults", "required_input_format")
                     if key in spec.metadata
                 },
             }

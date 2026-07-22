@@ -86,6 +86,82 @@
           "shm": {"mount_path": "/dev/shm"}
         }
       }
+    },
+    {
+      "id": "cangling-vector-optimize-v1.3",
+      "title": "道格拉斯-普克矢量优化工具箱",
+      "capabilities": [
+        "building_vector_optimization",
+        "vector_optimization"
+      ],
+      "runtime": "kubernetes_job",
+      "image": "192.168.100.41:5005/cangling/rs-algos:v1.3",
+      "container_environment": {
+        "PATH_OUTPUT": "{output_dir}",
+        "PATH_WORKING": "{output_dir}/working",
+        "ENTRY_POINT": "vector_optimize",
+        "DATA_INPUT_DIR1": "{input:input}",
+        "VO_SIMPLIFY_TOL": "10",
+        "VO_FILL_HOLES": "true",
+        "VO_MIN_AREA": "100",
+        "SYS_MEMORY": "16",
+        "SYS_CPU": "12000",
+        "SYS_GPU": "0",
+        "YC_TASK_ID": "0",
+        "AI_TASK_ID": "RS_VECTOR_OPT_{task_id}",
+        "KAFKA_TASK_ID": "RS_VECTOR_OPT_{task_id}",
+        "DATA_OUTPUT_DIR": "{output_dir}",
+        "AI_SERVER_URL": "http://localhost:8078",
+        "TEMP_PATH": "/var/",
+        "KAFKA_SERVER_IP_PORT": "192.168.100.41:9093",
+        "KAFKA_TOPIC": "ars-theme.algorithm_message_topic"
+      },
+      "pull_policy": "if_not_present",
+      "platforms": ["aarch64"],
+      "accelerators": ["cpu"],
+      "priority": 600,
+      "timeout_seconds": 86400,
+      "output_kind": "vector",
+      "output_globs": ["*.shp", "**/*.shp", "*.gpkg", "**/*.gpkg"],
+      "metadata": {
+        "required_input_format": "shp",
+        "algorithm": "Douglas-Peucker",
+        "defaults": {
+          "simplify_tolerance_m": 10,
+          "fill_holes": true,
+          "minimum_area_m2": 100
+        },
+        "kubernetes": {
+          "namespace": "ars-theme",
+          "service_account_name": "default",
+          "backoff_limit": 0,
+          "ttl_seconds_after_finished": 3600,
+          "resources": {
+            "requests": {
+              "cpu": "12",
+              "memory": "16Gi",
+              "ephemeral-storage": "10Gi"
+            },
+            "limits": {
+              "cpu": "12",
+              "memory": "16Gi",
+              "ephemeral-storage": "10Gi"
+            }
+          },
+          "security_context": {
+            "allowPrivilegeEscalation": true,
+            "capabilities": {"add": ["ALL"]}
+          },
+          "host_paths": [
+            {
+              "name": "shared-data",
+              "host_path": "/home/192.168.200.41/share",
+              "mount_path": "/41/share",
+              "type": "DirectoryOrCreate"
+            }
+          ]
+        }
+      }
     }
   ]
 }
