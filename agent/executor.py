@@ -39,8 +39,10 @@ class WorkflowExecutor:
         output_dir.mkdir(parents=True, exist_ok=True)
         results: dict[str, ToolResult] = {}
         ordered = self._topological_order(plan)
+        current_node = None
         try:
             for index, node in enumerate(ordered):
+                current_node = node
                 start_progress = 5 + int(index / max(len(ordered), 1) * 85)
                 if progress:
                     progress(start_progress, "running", node.title or node.tool, {"nodeId": node.id, "tool": node.tool})
@@ -90,6 +92,11 @@ class WorkflowExecutor:
                 missing_requirements=plan.missing_requirements,
             )
         except Exception as exc:
+            node_error = (
+                f"节点 {current_node.id}（{current_node.title or current_node.tool}）执行失败：{exc}"
+                if current_node is not None
+                else str(exc)
+            )
             error_path = output_dir / "error.log"
             artifacts: list[Artifact] = []
             warnings: list[str] = []
@@ -103,7 +110,7 @@ class WorkflowExecutor:
                 warnings.append(warning)
                 progress_extra["errorLogWriteError"] = str(log_exc)
             if progress:
-                progress(100, "failed", str(exc), progress_extra)
+                progress(100, "failed", node_error, progress_extra)
             return TaskResult(
                 task_id=task.task_id,
                 status="failed",
@@ -112,7 +119,7 @@ class WorkflowExecutor:
                 plan=plan,
                 artifacts=artifacts,
                 warnings=warnings,
-                error=str(exc),
+                error=node_error,
             )
 
     def _task_output_dir(self, task: TaskRequest) -> Path:

@@ -17,7 +17,7 @@ def multiclass_spec() -> ModelSpec:
     return ModelSpec(
         id="all-class",
         title="七分类",
-        capabilities=["building_instance_segmentation", "forest_segmentation"],
+        capabilities=["landcover_classification", "building_instance_segmentation", "forest_segmentation"],
         runtime="kubernetes_job",
         image="registry/all-class:v1",
         output_kind=AssetKind.raster,
@@ -163,6 +163,65 @@ def test_planner_traces_existing_mask_through_inspection_node(tmp_path: Path) ->
 
     assert [item.tool for item in plan.nodes] == ["inspect_asset", "categorical_mask_to_vector"]
     assert plan.nodes[1].inputs["input"] == "asset:input"
+
+
+def test_landcover_plan_reuses_existing_mask_for_explicit_classes(tmp_path: Path) -> None:
+    mask_path = tmp_path / "classified.tif"
+    data = np.array([[0, 1, 1], [4, 4, 0]], dtype="uint8")
+    with rasterio.open(
+        mask_path,
+        "w",
+        driver="GTiff",
+        width=3,
+        height=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=from_origin(0, 20, 10, 10),
+    ) as destination:
+        destination.write(data, 1)
+    settings = Settings(output_root=tmp_path / "output", deepseek_api_key=None)
+    planner = Planner(settings, build_tool_registry(), ModelRegistry([multiclass_spec()]))
+    task = TaskRequest.from_message(
+        {
+            "taskId": "reuse-all-classes",
+            "messageContent": {
+                "prompt": "提取全部分类矢量",
+                "inputs": [{"id": "input", "uri": str(mask_path), "kind": "raster"}],
+                "workflow": {
+                    "name": "reuse-all-classes",
+                    "nodes": [
+                        {
+                            "id": "model",
+                            "tool": "model_inference",
+                            "inputs": {"input": "asset:input"},
+                            "arguments": {"capability": "landcover_classification"},
+                        },
+                        {
+                            "id": "building",
+                            "tool": "categorical_mask_to_vector",
+                            "depends_on": ["model"],
+                            "inputs": {"input": "node:model"},
+                            "arguments": {"class_value": 1, "class_name": "建筑"},
+                        },
+                        {
+                            "id": "forest",
+                            "tool": "categorical_mask_to_vector",
+                            "depends_on": ["model"],
+                            "inputs": {"input": "node:model"},
+                            "arguments": {"class_value": 4, "class_name": "林地"},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner.plan(task)
+
+    assert [node.tool for node in plan.nodes] == ["categorical_mask_to_vector", "categorical_mask_to_vector"]
+    assert all(node.inputs["input"] == "asset:input" for node in plan.nodes)
+    assert all(not node.depends_on for node in plan.nodes)
 
 
 def test_same_all_class_model_runs_once_per_task(tmp_path: Path) -> None:

@@ -965,8 +965,23 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 expanded.append(node)
                 continue
             class_values = spec.metadata.get("class_values") or {}
+            if spec.output_kind.value != "raster" or not class_values:
+                expanded.append(node)
+                continue
+            existing_mask = self._categorical_mask_input(task, node, spec.metadata, plan)
+            if existing_mask is not None and node.id in explicit_sources:
+                mask_reference, mask_uri = existing_mask
+                # DeepSeek may already have added one or more vectorization nodes.
+                # Remove the redundant inference node and point every consumer at
+                # the existing classified raster. This also covers the aggregate
+                # landcover_classification capability, which has no single class value.
+                direct_raster_replacements[node.id] = mask_reference
+                plan.assumptions.append(
+                    f"输入栅格 {mask_uri} 经内容检查为已分类掩膜；跳过模型 {spec.id} 的重复推理"
+                )
+                continue
             class_config = class_values.get(capability)
-            if spec.output_kind.value != "raster" or class_config is None:
+            if class_config is None:
                 expanded.append(node)
                 continue
             if isinstance(class_config, dict):
@@ -975,17 +990,8 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             else:
                 class_value = int(class_config)
                 class_name = capability
-            existing_mask = self._categorical_mask_input(task, node, spec.metadata, plan)
             if existing_mask is not None:
                 mask_reference, mask_uri = existing_mask
-                if node.id in explicit_sources:
-                    # DeepSeek may already have added the vectorization node. Remove only
-                    # the redundant inference node and point its consumers at the mask.
-                    direct_raster_replacements[node.id] = mask_reference
-                    plan.assumptions.append(
-                        f"输入栅格 {mask_uri} 经内容检查为已分类掩膜；跳过模型 {spec.id} 的重复推理"
-                    )
-                    continue
                 node.tool = "categorical_mask_to_vector"
                 node.inputs = {"input": mask_reference}
                 node.arguments = {

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable
@@ -47,9 +49,18 @@ def _output_path(context: ToolContext, arguments: dict[str, Any], stem: str, def
 
 
 def _write_vector(gdf: Any, path: Path) -> None:
-    driver = "GPKG" if path.suffix.lower() == ".gpkg" else None
-    kwargs = {"driver": driver, "layer": path.stem} if driver else {}
-    gdf.to_file(path, encoding="utf-8", **kwargs)
+    if path.suffix.lower() != ".gpkg":
+        gdf.to_file(path, encoding="utf-8")
+        return
+
+    # GeoPackage is SQLite based. Some NFS/CIFS/hostPath shared filesystems allow
+    # ordinary file writes but cannot start SQLite transactions reliably. Build
+    # the database on the container-local filesystem and copy the completed file
+    # to the requested shared output path.
+    with tempfile.TemporaryDirectory(prefix="rs-agent-gpkg-") as directory:
+        staged = Path(directory) / path.name
+        gdf.to_file(staged, encoding="utf-8", driver="GPKG", layer=path.stem)
+        shutil.copy2(staged, path)
 
 
 def _artifact(path: Path, title: str) -> Artifact:
