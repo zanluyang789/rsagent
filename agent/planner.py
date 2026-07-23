@@ -124,6 +124,30 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             )
             return node_id
 
+        if self._raster_overlap_requested(prompt):
+            overlap_input: Any = None
+            if len(directory_ids) == 1:
+                overlap_input = f"asset:{directory_ids[0]}"
+            elif len(raster_ids) == 2:
+                overlap_input = [f"asset:{item}" for item in raster_ids]
+            if overlap_input is not None:
+                overlap_arguments: dict[str, Any] = {
+                    "recursive": True,
+                    "format": "shp" if "shp" in prompt else str(task.parameters.get("format", "gpkg")),
+                }
+                if task.parameters.get("area_crs"):
+                    overlap_arguments["area_crs"] = task.parameters["area_crs"]
+                add(
+                    "raster_overlap_area",
+                    {"input": overlap_input},
+                    overlap_arguments,
+                    "计算两景影像覆盖范围相交面积",
+                )
+                intents.extend(["raster_overlap", "overlap_area"])
+                assumptions.append("相交区按两景影像的地理覆盖外框计算；目录中的两个 TIF 由工具自动发现")
+            else:
+                missing.append("两景栅格相交分析需要一个内含正好两个 TIF 的目录，或两个独立栅格输入")
+
         # 固定 GIS 后处理按“合并→修复→平滑→套合→面积筛选→面积字段→重投影”串联。
         primary_vector = self._primary_vector(task)
         current_vector = f"asset:{primary_vector}" if primary_vector else None
@@ -919,6 +943,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         )
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
+        self._normalize_raster_overlap_workflow(task, plan)
         self._expand_categorical_model_outputs(task, plan)
         self._preserve_batch_model_artifacts(plan)
         self._remove_unsolicited_vector_optimization(task, plan)
@@ -968,6 +993,56 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _raster_overlap_requested(prompt: str) -> bool:
+        lowered = prompt.lower()
+        spatial_terms = any(
+            term in lowered
+            for term in ("相交", "重叠", "overlap", "intersection")
+        )
+        raster_terms = any(term in lowered for term in ("tif", "tiff", "影像", "栅格"))
+        return spatial_terms and raster_terms
+
+    @classmethod
+    def _normalize_raster_overlap_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Use a directory-aware footprint tool instead of inventing two class-mask inputs."""
+        if task.workflow or not cls._raster_overlap_requested(task.prompt):
+            return
+        directories = [asset for asset in task.inputs if asset.kind.value == "directory"]
+        rasters = [asset for asset in task.inputs if asset.kind.value == "raster"]
+        overlap_input: Any = None
+        if len(directories) == 1:
+            overlap_input = f"asset:{directories[0].id}"
+        elif len(rasters) == 2:
+            overlap_input = [f"asset:{asset.id}" for asset in rasters]
+        if overlap_input is None:
+            return
+
+        arguments: dict[str, Any] = {
+            "recursive": True,
+            "format": "shp" if "shp" in task.prompt.lower() else str(task.parameters.get("format", "gpkg")),
+        }
+        if task.parameters.get("area_crs"):
+            arguments["area_crs"] = task.parameters["area_crs"]
+        plan.name = "两景栅格覆盖范围相交面积分析"
+        plan.summary = "自动发现目录内的两个 TIF，统一坐标系并计算地理覆盖范围相交区和面积。"
+        plan.intents = ["检查两个栅格是否相交", "计算相交区面积"]
+        plan.nodes = [
+            WorkflowNode(
+                id="raster_overlap",
+                tool="raster_overlap_area",
+                inputs={"input": overlap_input},
+                arguments=arguments,
+                title="计算两景影像覆盖范围相交面积",
+            )
+        ]
+        plan.missing_requirements = []
+        plan.tool_requests = []
+        plan.assumptions = [
+            "目录中的两个 TIF 由工具自动发现，无需分别提供资产 ID",
+            "相交区按影像地理覆盖外框计算，不假设有效像元值为1",
+        ]
 
     @staticmethod
     def _preserve_batch_model_artifacts(plan: WorkflowPlan) -> None:

@@ -188,3 +188,32 @@ def test_artifact_lists_are_limited_to_batch_aware_tools() -> None:
 
     assert plan.nodes[1].inputs["input"] == "node:model#artifacts"
     assert plan.nodes[2].inputs["input"] == "node:building"
+
+
+def test_deepseek_two_tif_directory_plan_is_replaced_with_overlap_tool() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "directory-overlap",
+            "messageContent": {
+                "prompt": "检查两个TIF数据是否有相交区并计算面积",
+                "inputs": [{"id": "data_input_dir1", "uri": "/data/two-tifs", "kind": "directory"}],
+            },
+        }
+    )
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "bad-deepseek-plan",
+            "missing_requirements": ["当前仅有一个资产ID，无法区分两个TIF"],
+            "assumptions": ["假设有效像元值为1"],
+            "nodes": [
+                {"id": "n1", "tool": "categorical_mask_to_vector", "inputs": {"input": "asset:data_input_dir1"}, "arguments": {"class_value": 1}}
+            ],
+        }
+    )
+
+    Planner._normalize_raster_overlap_workflow(task, plan)
+
+    assert not plan.missing_requirements
+    assert [node.tool for node in plan.nodes] == ["raster_overlap_area"]
+    assert plan.nodes[0].inputs["input"] == "asset:data_input_dir1"
+    assert all("有效像元值为1" not in item for item in plan.assumptions)

@@ -6,7 +6,7 @@ from typing import Any
 
 from ..registry import ToolContext
 from ..schemas import Artifact, AssetKind, ToolResult
-from .gis import _area_values, _artifact, _geo_imports, _output_path, _package_shapefile, _uri, _write_vector
+from .gis import DEFAULT_AREA_CRS, _area_values, _artifact, _geo_imports, _output_path, _package_shapefile, _uri, _write_vector
 
 
 def summarize_inference(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
@@ -36,9 +36,7 @@ def vector_area_ratio(context: ToolContext, inputs: dict[str, Any], arguments: d
     aoi = gpd.read_file(_uri(inputs["aoi"]))
     if target.crs is None or aoi.crs is None:
         raise ValueError("目标图层和统计范围必须具有 CRS")
-    working_crs = arguments.get("area_crs") or (aoi.estimate_utm_crs() if aoi.crs.is_geographic else aoi.crs)
-    if working_crs is None:
-        raise ValueError("无法选择面积投影，请提供 area_crs")
+    working_crs = arguments.get("area_crs") or DEFAULT_AREA_CRS
     target = target.to_crs(working_crs)
     aoi = aoi.to_crs(working_crs)
     clipped = gpd.clip(target, aoi, keep_geom_type=True)
@@ -63,7 +61,9 @@ def vector_size_classify(context: ToolContext, inputs: dict[str, Any], arguments
     value_field = str(arguments.get("value_field", "size_val"))
     if gdf.crs is None:
         raise ValueError("尺寸分类输入缺少 CRS")
-    working_crs = arguments.get("measure_crs") or (gdf.estimate_utm_crs() if gdf.crs.is_geographic else gdf.crs)
+    working_crs = arguments.get("measure_crs") or (
+        DEFAULT_AREA_CRS if measure == "area" else (gdf.estimate_utm_crs() if gdf.crs.is_geographic else gdf.crs)
+    )
     measured = gdf.to_crs(working_crs)
     if measure == "area":
         values = measured.geometry.area

@@ -91,6 +91,8 @@ def test_inspect_then_area_and_stats_workflow(tmp_path: Path) -> None:
     assert result.metrics["n1"]["feature_count"] == 2
     assert result.metrics["n2"]["total_area_m2"] > 0
     assert result.metrics["n3"]["total_area_m2"] > 0
+    assert result.metrics["n2"]["area_crs"] == "ESRI:102025"
+    assert result.metrics["n3"]["area_crs"] == "ESRI:102025"
 
 
 def test_ndvi_workflow(tmp_path: Path) -> None:

@@ -12,6 +12,9 @@ from ..registry import ToolContext
 from ..schemas import Artifact, AssetKind, ToolResult
 
 
+DEFAULT_AREA_CRS = "ESRI:102025"
+
+
 def _geo_imports() -> tuple[Any, Any, Any, Any]:
     try:
         import geopandas as gpd
@@ -88,17 +91,12 @@ def _area_values(gdf: Any, area_crs: str | None = None) -> tuple[Any, str, list[
         measured = gdf.set_crs(area_crs, allow_override=True)
         used_crs = str(area_crs)
         warnings.append("输入无 CRS，已按 area_crs 解释坐标；请确认该假设")
-    elif gdf.crs.is_geographic:
-        target = area_crs or gdf.estimate_utm_crs()
-        if target is None:
-            raise ValueError("无法自动选择面积投影，请提供 area_crs")
-        measured = gdf.to_crs(target)
-        used_crs = str(target)
-        if not area_crs:
-            warnings.append(f"面积使用自动估算的局部投影 {used_crs}")
     else:
-        measured = gdf.to_crs(area_crs) if area_crs else gdf
+        target = area_crs or DEFAULT_AREA_CRS
+        measured = gdf.to_crs(target)
         used_crs = str(measured.crs)
+        if not area_crs:
+            warnings.append(f"面积使用默认等面积投影 {DEFAULT_AREA_CRS}（Asia North Albers Equal Area Conic）")
     return measured.geometry.area, used_crs, warnings
 
 

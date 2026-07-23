@@ -27,7 +27,7 @@ from .domain import (
     vector_size_classify,
     vector_density_render,
 )
-from .raster_workflows import catalog_ingest_manifest, multimodal_overlap_tile, raster_clip_to_roi
+from .raster_workflows import catalog_ingest_manifest, multimodal_overlap_tile, raster_clip_to_roi, raster_overlap_area
 from .advanced_gis import (
     raster_extreme_points,
     vector_boundary_lines,
@@ -84,6 +84,7 @@ def build_tool_registry() -> ToolRegistry:
     add("vector_size_classify", "大中小尺寸分类", "按面积、主轴长或周长分为大、中、小三类；建筑面积未给阈值时可按 33%/67% 分位数自适应分类。", vector_size_classify, categories=["statistics", "marine", "urban"], input_kinds=["vector"], output_kinds=["vector", "metrics"], parameters={"measure": "area|major_axis|perimeter", "classification_method": "fixed|quantile", "small_max": "fixed 模式必填", "medium_max": "fixed 模式必填", "quantiles": "default [0.3333,0.6667]", "field": "default size_cls", "format": "gpkg|shp"}, requirements=["船只等具有固定业务口径的对象应提供阈值；建筑探索性统计可使用 quantile"])
     add("vector_density_render", "矢量密度图渲染", "将建筑等目标的中心点进行高斯核密度计算，输出密度数值 GeoTIFF 和 RGBA 渲染 GeoTIFF。", vector_density_render, categories=["urban", "render"], input_kinds=["vector"], output_kinds=["raster", "metrics"], parameters={"cell_size": "optional meters", "bandwidth": "optional meters", "weight_field": "optional", "working_crs": "optional"})
     add("raster_clip_to_roi", "ROI 批量影像裁剪", "扫描单影像或文件夹，仅裁剪与 ROI 相交的影像并生成目录及清单。", raster_clip_to_roi, categories=["raster", "preprocess"], input_kinds=["raster|directory", "vector"], output_kinds=["directory", "raster", "table"], parameters={"recursive": True}, requirements=["ROI 必须具有 CRS；未显式提供时目录内必须只有一个 ROI 矢量"])
+    add("raster_overlap_area", "两景栅格覆盖范围相交面积", "自动扫描目录内正好两个 TIF/栅格文件，统一 CRS 后计算影像地理覆盖外框的相交区、平方米面积和双方覆盖比例。", raster_overlap_area, categories=["raster", "overlay", "statistics"], input_kinds=["raster[]|directory"], output_kinds=["vector", "metrics"], parameters={"recursive": True, "area_crs": "optional; default ESRI:102025", "format": "gpkg|shp"}, requirements=["输入中必须正好有两个带 CRS 的栅格；默认按影像覆盖外框而不是有效像元掩膜计算"])
     add("multimodal_overlap_tile", "多源共同重叠区对应切片", "以光学影像网格为基准，对光学、SAR、LiDAR 共同重叠区生成严格对应的 1024×1024 切片及空间索引。", multimodal_overlap_tile, categories=["raster", "pointcloud", "preprocess", "catalog"], input_kinds=["raster", "raster", "raster|pointcloud"], output_kinds=["table", "vector", "directory"], parameters={"tile_size": 1024, "full_tiles_only": True, "resampling": "nearest|bilinear|cubic", "pointcloud_format": "las|laz"}, requirements=["LAS/LAZ 实际切片需要 PDAL 或独立点云 docker_job；三类数据必须有 CRS"])
     add("catalog_ingest_manifest", "切片成果入库", "把 dataset_manifest.json POST 到系统入库接口并保存回执。", catalog_ingest_manifest, categories=["catalog", "integration"], input_kinds=["table"], output_kinds=["table", "metrics"], parameters={"endpoint": "optional; defaults SYSTEM_INGEST_ENDPOINT", "token": "optional", "timeout_seconds": 120}, requirements=["必须配置系统入库 HTTP 接口协议"])
     add("vector_centerline", "面状道路/河道中心线", "使用纯 NumPy 栅格骨架化从面状道路或河道提取中心线网络。", vector_centerline, categories=["vector", "hydrology", "transport"], input_kinds=["vector"], output_kinds=["vector", "metrics"], parameters={"resolution": "optional meters", "min_branch_length": "optional meters", "mode": "network|longest", "working_crs": "optional"}, requirements=["输入必须是带 CRS 的道路/河道面；骨架结果需要按数据分辨率复核"])

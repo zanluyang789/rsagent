@@ -12,6 +12,8 @@
 - 矢量平滑、合并、面积筛选、缓冲套合、面积字段、拓扑修复、重投影、数量/面积统计、停车利用率。
 - NDVI 分块计算及 `<0.2`、`0.2–0.5`、`>0.5` 分级统计。
 - 七分类模型支持一次输入多景影像；模型返回的全部分类 TIFF 会逐景完成建筑、道路等按值矢量化，再汇总并分别导出带 `source` 影像来源字段的完整矢量成果。
+- 单目录两个 TIFF 可自动检查覆盖范围是否相交，输出相交区矢量、面积及相对双方的覆盖比例。
+- 面积计算默认使用 `ESRI:102025`（Asia North Albers Equal Area Conic），也可通过 `area_crs` 覆盖。
 - 解译成果统计、面积占比、船只尺寸分类、建筑体量、屋顶光伏潜力等领域工具。
 - 每次成功任务输出 `report.json`、`report.md`、空间成果和错误/模型日志。
 
@@ -75,7 +77,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t rs-analysis-agent:0.4.0-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.10-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -111,7 +113,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t rs-analysis-agent:0.4.0-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.10-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -119,7 +121,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t rs-analysis-agent:0.4.0-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.10-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

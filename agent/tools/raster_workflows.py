@@ -11,7 +11,7 @@ from typing import Any
 
 from ..registry import NeedsInputError, ToolContext
 from ..schemas import Artifact, AssetKind, ToolResult
-from .gis import _uri
+from .gis import _area_values, _artifact, _output_path, _package_shapefile, _uri, _write_vector
 
 
 RASTER_SUFFIXES = {".tif", ".tiff", ".img", ".vrt", ".jp2"}
@@ -19,6 +19,16 @@ POINTCLOUD_SUFFIXES = {".las", ".laz"}
 
 
 def _raster_files(value: Any, recursive: bool = True) -> list[Path]:
+    if isinstance(value, (list, tuple)):
+        combined: list[Path] = []
+        seen: set[str] = set()
+        for item in value:
+            for path in _raster_files(item, recursive=recursive):
+                key = str(path.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    combined.append(path)
+        return combined
     path = Path(_uri(value))
     if path.is_file() and path.suffix.lower() in RASTER_SUFFIXES:
         return [path]
@@ -26,6 +36,94 @@ def _raster_files(value: Any, recursive: bool = True) -> list[Path]:
         raise FileNotFoundError(path)
     iterator = path.rglob("*") if recursive else path.glob("*")
     return sorted(item for item in iterator if item.is_file() and item.suffix.lower() in RASTER_SUFFIXES)
+
+
+def raster_overlap_area(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
+    """Calculate the exact intersection of two georeferenced raster footprints."""
+    try:
+        import geopandas as gpd
+        import rasterio
+        from rasterio.warp import transform_geom
+        from shapely.geometry import Polygon, mapping, shape
+    except ImportError as exc:
+        raise RuntimeError("栅格覆盖范围相交分析需要 rasterio、shapely 和 geopandas") from exc
+
+    value = inputs.get("rasters") if inputs.get("rasters") is not None else inputs.get("input")
+    if value is None:
+        raise NeedsInputError("栅格相交分析缺少输入目录或两个 TIF 文件")
+    rasters = _raster_files(value, recursive=bool(arguments.get("recursive", True)))
+    if len(rasters) != 2:
+        raise NeedsInputError(
+            f"栅格相交分析需要正好两个 TIF/栅格文件；当前在输入中发现 {len(rasters)} 个，请整理目录后重试"
+        )
+
+    footprints: list[Any] = []
+    source_crs: list[str] = []
+    for path in rasters:
+        with rasterio.open(path) as source:
+            if source.crs is None:
+                raise NeedsInputError(f"影像缺少 CRS，无法判断空间相交关系：{path}")
+            corners = [
+                source.transform * (0, 0),
+                source.transform * (source.width, 0),
+                source.transform * (source.width, source.height),
+                source.transform * (0, source.height),
+            ]
+            footprints.append(Polygon(corners))
+            source_crs.append(str(source.crs))
+
+    reference_crs = source_crs[0]
+    if source_crs[1] != reference_crs:
+        footprints[1] = shape(
+            transform_geom(source_crs[1], reference_crs, mapping(footprints[1]), precision=-1)
+        )
+    overlap = footprints[0].intersection(footprints[1])
+    measurements = gpd.GeoDataFrame(
+        {"kind": ["raster_a", "raster_b", "overlap"]},
+        geometry=[footprints[0], footprints[1], overlap],
+        crs=reference_crs,
+    )
+    area_values, used_area_crs, area_warnings = _area_values(measurements, arguments.get("area_crs"))
+    footprint_areas = [float(area_values.iloc[0]), float(area_values.iloc[1])]
+    overlap_area = float(area_values.iloc[2])
+    has_area_overlap = not overlap.is_empty and overlap_area > 0
+    metrics: dict[str, Any] = {
+        "raster_count": 2,
+        "sources": [str(path) for path in rasters],
+        "source_crs": source_crs,
+        "reference_crs": reference_crs,
+        "overlap": has_area_overlap,
+        "overlap_area_m2": overlap_area,
+        "area_crs": used_area_crs,
+        "footprint_area_m2": footprint_areas,
+        "overlap_ratio_of_raster_a": overlap_area / footprint_areas[0] if footprint_areas[0] else None,
+        "overlap_ratio_of_raster_b": overlap_area / footprint_areas[1] if footprint_areas[1] else None,
+    }
+    warnings = [
+        *area_warnings,
+        "相交区按两景影像的地理覆盖外框计算，不按 NoData/透明像元进一步剔除",
+    ]
+    if not has_area_overlap:
+        warnings.append("两景影像没有具有正面积的空间相交区")
+        return ToolResult(metrics=metrics, warnings=warnings)
+
+    result = gpd.GeoDataFrame(
+        {
+            "raster_a": [rasters[0].name],
+            "raster_b": [rasters[1].name],
+            "area_m2": [overlap_area],
+        },
+        geometry=[overlap],
+        crs=reference_crs,
+    )
+    output = _output_path(context, arguments, "raster_overlap", ".gpkg")
+    _write_vector(result, output)
+    artifacts = [_artifact(output, "两景影像相交区")]
+    packaged = _package_shapefile(output)
+    if packaged:
+        artifacts.append(packaged)
+    metrics["overlap_bounds"] = list(overlap.bounds)
+    return ToolResult(artifacts=artifacts, metrics=metrics, warnings=warnings)
 
 
 def _discover_roi(source: Any) -> Path:

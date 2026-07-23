@@ -43,6 +43,25 @@ def test_building_size_workflow_outputs_shp_and_stats() -> None:
     assert classify.arguments["format"] == "shp"
 
 
+def test_two_tifs_in_one_directory_plan_without_requesting_separate_asset_ids() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "two-tif-overlap",
+            "messageContent": {
+                "prompt": "检查文件夹内两个TIF是否有相交区，并计算相交面积",
+                "inputs": [{"id": "data_input_dir1", "uri": "/data/two-tifs", "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = planner_with().plan(task)
+
+    assert not plan.missing_requirements
+    assert [node.tool for node in plan.nodes] == ["raster_overlap_area"]
+    assert plan.nodes[0].inputs["input"] == "asset:data_input_dir1"
+    assert all(node.tool != "categorical_mask_to_vector" for node in plan.nodes)
+
+
 def test_building_size_workflow_uses_adaptive_area_thresholds_when_omitted() -> None:
     task = TaskRequest.from_message(
         {
@@ -385,6 +404,52 @@ def test_roi_clip_and_multimodal_tiles_execute(tmp_path: Path) -> None:
     assert ingest_result.status == "needs_input"
     assert any("SYSTEM_INGEST_ENDPOINT" in item for item in ingest_result.missing_requirements)
     assert any(artifact.title == "多源切片入库清单" for artifact in ingest_result.artifacts)
+
+
+def test_two_rasters_in_directory_overlap_area_executes(tmp_path: Path) -> None:
+    image_dir = tmp_path / "two-tifs"
+    image_dir.mkdir()
+    for name, origin_x in (("first.tif", 0), ("second.tif", 50)):
+        with rasterio.open(
+            image_dir / name,
+            "w",
+            driver="GTiff",
+            width=100,
+            height=100,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:3857",
+            transform=from_origin(origin_x, 100, 1, 1),
+        ) as destination:
+            destination.write(np.ones((100, 100), dtype="uint8"), 1)
+
+    result = AnalysisAgent(_settings(tmp_path)).handle(
+        {
+            "taskId": "two-tif-overlap-exec",
+            "messageContent": {
+                "prompt": "计算目录内两个TIF的相交区面积",
+                "inputs": [{"id": "folder", "uri": str(image_dir), "kind": "directory"}],
+                "workflow": {
+                    "name": "overlap",
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "tool": "raster_overlap_area",
+                            "inputs": {"input": "asset:folder"},
+                            "arguments": {"area_crs": "EPSG:3857", "format": "gpkg"},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed"
+    assert result.metrics["n1"]["raster_count"] == 2
+    assert result.metrics["n1"]["overlap"] is True
+    assert abs(result.metrics["n1"]["overlap_area_m2"] - 5000.0) < 1e-6
+    overlap = next(artifact for artifact in result.artifacts if artifact.title == "两景影像相交区")
+    assert Path(overlap.uri).exists()
 
 
 def test_building_area_classes_and_density_render_execute(tmp_path: Path) -> None:
