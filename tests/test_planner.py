@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from agent.config import Settings
-from agent.models import ModelRegistry
+from agent.models import ModelRegistry, ModelSpec
 from agent.planner import Planner
 from agent.schemas import TaskRequest, WorkflowPlan
 from agent.tools import build_tool_registry
@@ -217,3 +217,195 @@ def test_deepseek_two_tif_directory_plan_is_replaced_with_overlap_tool() -> None
     assert [node.tool for node in plan.nodes] == ["raster_overlap_area"]
     assert plan.nodes[0].inputs["input"] == "asset:data_input_dir1"
     assert all("有效像元值为1" not in item for item in plan.assumptions)
+
+
+def test_mixed_optical_ndsm_directory_is_bound_to_forest_height_workflow(tmp_path: Path) -> None:
+    optical = tmp_path / "Tile_9_wgs84.tif"
+    ndsm = tmp_path / "N-DSM-all.tif"
+    optical.write_bytes(b"not-a-real-raster")
+    ndsm.write_bytes(b"not-a-real-raster")
+    (tmp_path / "Tile_9_wgs84.tif.aux.xml").write_text("<xml/>", encoding="utf-8")
+    (tmp_path / "N-DSM-all.tif.ovr").write_bytes(b"overview")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "forest-directory-height",
+            "messageContent": {
+                "prompt": "提取林地，结合lidar数据，计算林地最高高度",
+                "inputs": [{"id": "data_input_dir1", "uri": str(tmp_path), "kind": "directory"}],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [
+            ModelSpec(
+                id="all-class",
+                title="七分类",
+                capabilities=["forest_segmentation"],
+                output_kind="raster",
+            )
+        ]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    discovered = [asset for asset in task.inputs if asset.metadata.get("discovered_from_directory")]
+    assert {(Path(asset.uri).name, asset.role) for asset in discovered} == {
+        ("Tile_9_wgs84.tif", "optical"),
+        ("N-DSM-all.tif", "lidar_ndsm"),
+    }
+    assert [node.tool for node in plan.nodes] == [
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vector_surface_height_stats",
+    ]
+    by_id = {asset.id: asset for asset in task.inputs}
+    optical_id = plan.nodes[0].inputs["input"].removeprefix("asset:")
+    assert Path(by_id[optical_id].uri).name == "Tile_9_wgs84.tif"
+    assert plan.nodes[1].inputs["input"] == "node:forest_model#artifacts"
+    height_node = plan.nodes[2]
+    surface_id = height_node.inputs["surface"].removeprefix("asset:")
+    assert Path(by_id[surface_id].uri).name == "N-DSM-all.tif"
+    assert height_node.inputs["polygons"] == "node:forest_vector"
+    assert height_node.arguments["input_is_height"] is True
+    assert not plan.missing_requirements
+
+
+def test_plain_optical_tile_directory_remains_one_batch_asset(tmp_path: Path) -> None:
+    for index in range(5):
+        (tmp_path / f"Tile_{index}.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "optical-batch",
+            "messageContent": {
+                "prompt": "提取影像中的建筑、道路",
+                "inputs": [{"id": "data_input_dir1", "uri": str(tmp_path), "kind": "directory"}],
+            },
+        }
+    )
+
+    Planner._enrich_directory_assets(task)
+
+    assert len(task.inputs) == 1
+    assert task.inputs[0].kind.value == "directory"
+    assert task.inputs[0].metadata["discovered_raster_roles"] == ["optical"]
+    assert task.inputs[0].metadata["discovered_raster_count"] == 5
+
+
+def test_mixed_directory_stages_every_optical_tile_before_forest_model(tmp_path: Path) -> None:
+    for index in range(3):
+        (tmp_path / f"Tile_{index}_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (tmp_path / "N-DSM-all.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "mixed-optical-batch-height",
+            "messageContent": {
+                "prompt": "提取林地，结合lidar数据，计算林地最高高度",
+                "inputs": [{"id": "data_input_dir1", "uri": str(tmp_path), "kind": "directory"}],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [ModelSpec(id="all-class", title="七分类", capabilities=["forest_segmentation"], output_kind="raster")]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "raster_stage_collection",
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vector_surface_height_stats",
+    ]
+    staged_inputs = plan.nodes[0].inputs["rasters"]
+    assert len(staged_inputs) == 3
+    by_id = {asset.id: asset for asset in task.inputs}
+    assert {
+        Path(by_id[value.removeprefix("asset:")].uri).name for value in staged_inputs
+    } == {
+        "Tile_0_wgs84.tif",
+        "Tile_1_wgs84.tif",
+        "Tile_2_wgs84.tif",
+    }
+    assert plan.nodes[1].inputs["input"] == "node:forest_optical_batch"
+    assert plan.nodes[1].depends_on == ["forest_optical_batch"]
+    assert not plan.missing_requirements
+
+
+def test_separate_optical_directory_and_ndsm_file_use_batch_directory_directly(tmp_path: Path) -> None:
+    optical_dir = tmp_path / "optical"
+    optical_dir.mkdir()
+    for index in range(3):
+        (optical_dir / f"Tile_{index}.tif").write_bytes(b"not-a-real-raster")
+    ndsm = tmp_path / "N-DSM-all.tif"
+    ndsm.write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "separate-optical-directory-height",
+            "messageContent": {
+                "prompt": "提取林地，结合lidar数据，计算林地最高高度",
+                "inputs": [
+                    {"id": "data_input_dir1", "uri": str(optical_dir), "kind": "directory"},
+                    {"id": "data_input_dir2", "uri": str(ndsm), "kind": "raster"},
+                ],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [ModelSpec(id="all-class", title="七分类", capabilities=["forest_segmentation"], output_kind="raster")]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vector_surface_height_stats",
+    ]
+    assert plan.nodes[0].inputs["input"] == "asset:data_input_dir1"
+    assert plan.nodes[2].inputs["surface"] == "asset:data_input_dir2"
+    assert plan.nodes[2].arguments["input_is_height"] is True
+    assert not plan.missing_requirements
+
+
+def test_separate_optical_and_ndsm_directories_are_bound_automatically(tmp_path: Path) -> None:
+    optical_dir = tmp_path / "optical"
+    height_dir = tmp_path / "height"
+    optical_dir.mkdir()
+    height_dir.mkdir()
+    for index in range(2):
+        (optical_dir / f"Tile_{index}.tif").write_bytes(b"not-a-real-raster")
+    (height_dir / "N-DSM-all.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "separate-optical-height-directories",
+            "messageContent": {
+                "prompt": "提取林地，结合lidar数据，计算林地最高高度",
+                "inputs": [
+                    {"id": "data_input_dir1", "uri": str(optical_dir), "kind": "directory"},
+                    {"id": "data_input_dir2", "uri": str(height_dir), "kind": "directory"},
+                ],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [ModelSpec(id="all-class", title="七分类", capabilities=["forest_segmentation"], output_kind="raster")]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vector_surface_height_stats",
+    ]
+    assert plan.nodes[0].inputs["input"] == "asset:data_input_dir1"
+    surface_ref = plan.nodes[2].inputs["surface"]
+    surface_id = surface_ref.removeprefix("asset:")
+    surface = next(asset for asset in task.inputs if asset.id == surface_id)
+    assert Path(surface.uri).name == "N-DSM-all.tif"
+    assert plan.nodes[2].arguments["input_is_height"] is True
+    assert not plan.missing_requirements

@@ -9,7 +9,7 @@ from typing import Any
 from .config import Settings
 from .models import ModelRegistry
 from .registry import ToolRegistry
-from .schemas import TaskRequest, WorkflowNode, WorkflowPlan
+from .schemas import Asset, TaskRequest, WorkflowNode, WorkflowPlan
 
 
 class PlanningError(RuntimeError):
@@ -23,6 +23,7 @@ class Planner:
         self.models = models
 
     def plan(self, task: TaskRequest) -> WorkflowPlan:
+        self._enrich_directory_assets(task)
         self._enrich_asset_metadata(task)
         if task.workflow:
             plan = WorkflowPlan.model_validate(task.workflow)
@@ -944,6 +945,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._normalize_raster_overlap_workflow(task, plan)
+        self._normalize_directory_height_workflow(task, plan)
         self._expand_categorical_model_outputs(task, plan)
         self._preserve_batch_model_artifacts(plan)
         self._remove_unsolicited_vector_optimization(task, plan)
@@ -1042,6 +1044,217 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.assumptions = [
             "目录中的两个 TIF 由工具自动发现，无需分别提供资产 ID",
             "相交区按影像地理覆盖外框计算，不假设有效像元值为1",
+        ]
+
+    @staticmethod
+    def _enrich_directory_assets(task: TaskRequest) -> None:
+        """Expose clearly mixed raster modalities inside one platform directory as typed assets."""
+        for asset in task.inputs:
+            if asset.kind.value != "raster":
+                continue
+            inferred_role = Planner._infer_raster_role(Path(asset.uri))
+            generic_role = (
+                not asset.role
+                or asset.role == "input"
+                or asset.role == asset.id
+                or asset.role.lower().startswith("data_input")
+            )
+            if generic_role:
+                asset.role = inferred_role
+                asset.metadata.setdefault("role_inferred_from_filename", True)
+
+        existing_uris = {str(Path(asset.uri)) for asset in task.inputs}
+        existing_ids = {asset.id for asset in task.inputs}
+        additions: list[Asset] = []
+        raster_suffixes = {".tif", ".tiff", ".img", ".vrt", ".jp2"}
+        for directory_asset in list(task.inputs):
+            if directory_asset.kind.value != "directory":
+                continue
+            directory = Path(directory_asset.uri)
+            if not directory.is_dir():
+                continue
+            try:
+                rasters = sorted(
+                    path for path in directory.rglob("*")
+                    if path.is_file() and path.suffix.lower() in raster_suffixes
+                )
+            except OSError:
+                continue
+            classified: list[tuple[Path, str]] = []
+            for path in rasters:
+                classified.append((path, Planner._infer_raster_role(path)))
+
+            roles = {role for _, role in classified}
+            directory_asset.metadata["discovered_raster_roles"] = sorted(roles)
+            directory_asset.metadata["discovered_raster_count"] = len(classified)
+            # A folder of ordinary optical tiles must remain a batch directory.
+            # Height-only folders are expanded so a separate nDSM/DSM input
+            # directory can still be bound automatically.
+            if roles == {"optical"} or not roles.intersection({"lidar_ndsm", "lidar_dsm", "lidar_dtm"}):
+                continue
+            counters: dict[str, int] = {}
+            for path, role in classified:
+                if str(path) in existing_uris:
+                    continue
+                counters[role] = counters.get(role, 0) + 1
+                safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", path.stem).strip("_") or "raster"
+                asset_id = f"{directory_asset.id}_{role}_{counters[role]}_{safe_stem}"
+                suffix = 2
+                while asset_id in existing_ids:
+                    asset_id = f"{directory_asset.id}_{role}_{counters[role]}_{safe_stem}_{suffix}"
+                    suffix += 1
+                additions.append(
+                    Asset(
+                        id=asset_id,
+                        uri=str(path),
+                        role=role,
+                        kind="raster",
+                        metadata={"discovered_from_directory": directory_asset.id},
+                    )
+                )
+                existing_uris.add(str(path))
+                existing_ids.add(asset_id)
+        task.inputs.extend(additions)
+
+    @staticmethod
+    def _infer_raster_role(path: Path) -> str:
+        compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", path.stem.lower())
+        if any(term in compact for term in ("ndsm", "chm", "canopyheight", "归一化高度", "冠层高度")):
+            return "lidar_ndsm"
+        if any(term in compact for term in ("dtm", "dem", "ground", "terrain", "地面", "地形")):
+            return "lidar_dtm"
+        if any(term in compact for term in ("dsm", "surface", "表面模型")):
+            return "lidar_dsm"
+        if any(term in compact for term in ("sar", "radar", "雷达")):
+            return "sar"
+        return "optical"
+
+    @classmethod
+    def _normalize_directory_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Bind optical and nDSM/CHM files automatically for forest height tasks."""
+        if task.workflow or "高度" not in task.prompt or not any(
+            asset.metadata.get("discovered_from_directory")
+            or asset.metadata.get("discovered_raster_roles")
+            or asset.metadata.get("role_inferred_from_filename")
+            for asset in task.inputs
+        ):
+            return
+        prompt = task.prompt.lower()
+        if not any(term in prompt for term in ("林地", "森林")):
+            return
+        pure_optical_directories = [
+            asset
+            for asset in task.inputs
+            if asset.kind.value == "directory"
+            and asset.metadata.get("discovered_raster_roles") == ["optical"]
+            and int(asset.metadata.get("discovered_raster_count") or 0) > 0
+        ]
+        optical_assets = [
+            asset
+            for asset in task.inputs
+            if asset.kind.value == "raster"
+            and any(term in f"{asset.id} {asset.role}".lower() for term in ("optical", "光学", "航空", "影像"))
+        ]
+        height_id = cls._asset_by_role(
+            task,
+            ("ndsm", "chm", "canopy_height", "归一化高度", "冠层高度"),
+            {"raster"},
+        )
+        dsm_id = cls._asset_by_role(task, ("dsm", "surface", "表面模型"), {"raster"})
+        dtm_id = cls._asset_by_role(task, ("dtm", "dem", "ground", "terrain", "地面", "地形"), {"raster"})
+        surface_id = height_id or dsm_id
+        if (not pure_optical_directories and not optical_assets) or surface_id is None:
+            return
+        input_is_height = height_id is not None
+        if not input_is_height and dtm_id is None:
+            return
+
+        prefix_nodes: list[WorkflowNode] = []
+        if len(pure_optical_directories) == 1 and not optical_assets:
+            optical_ref = f"asset:{pure_optical_directories[0].id}"
+            optical_label = Path(pure_optical_directories[0].uri).name
+            model_dependencies: list[str] = []
+        elif not pure_optical_directories and len(optical_assets) == 1:
+            optical_ref = f"asset:{optical_assets[0].id}"
+            optical_label = Path(optical_assets[0].uri).name
+            model_dependencies = []
+        else:
+            optical_sources = [
+                *[f"asset:{asset.id}" for asset in pure_optical_directories],
+                *[f"asset:{asset.id}" for asset in optical_assets],
+            ]
+            optical_count = sum(
+                int(asset.metadata.get("discovered_raster_count") or 0)
+                for asset in pure_optical_directories
+            ) + len(optical_assets)
+            optical_ref = "node:forest_optical_batch"
+            optical_label = f"{optical_count} 景光学影像"
+            model_dependencies = ["forest_optical_batch"]
+            prefix_nodes.append(
+                WorkflowNode(
+                    id="forest_optical_batch",
+                    tool="raster_stage_collection",
+                    inputs={"rasters": optical_sources},
+                    arguments={"include_sidecars": True},
+                    title="汇集多景光学影像输入",
+                )
+            )
+
+        height_inputs: dict[str, Any] = {
+            "polygons": "node:forest_vector",
+            "surface": f"asset:{surface_id}",
+        }
+        if not input_is_height and dtm_id:
+            height_inputs["ground"] = f"asset:{dtm_id}"
+        plan.name = "林地提取与最高高度计算"
+        plan.summary = "自动识别目录中的光学影像与 LiDAR 高度栅格，提取林地并统计每个林地图斑最高高度。"
+        plan.intents = ["提取林地", "计算林地最高高度"]
+        plan.nodes = [
+            *prefix_nodes,
+            WorkflowNode(
+                id="forest_model",
+                tool="model_inference",
+                depends_on=model_dependencies,
+                inputs={"input": optical_ref},
+                arguments={"capability": "forest_segmentation", "accelerator": "auto"},
+                title="光学影像林地分割",
+            ),
+            WorkflowNode(
+                id="forest_vector",
+                tool="categorical_mask_to_vector",
+                depends_on=["forest_model"],
+                inputs={"input": "node:forest_model"},
+                arguments={
+                    "class_value": 4,
+                    "class_name": "林地",
+                    "band": 1,
+                    "merge_adjacent": True,
+                    "minimum_pixels": 1,
+                    "format": "gpkg",
+                },
+                title="林地掩膜矢量化",
+            ),
+            WorkflowNode(
+                id="forest_max_height",
+                tool="vector_surface_height_stats",
+                depends_on=["forest_vector"],
+                inputs=height_inputs,
+                arguments={
+                    "statistic": "max",
+                    "input_is_height": input_is_height,
+                    "field": "max_h_m",
+                    "minimum_height": task.parameters.get("minimum_height", 0),
+                    "format": "shp",
+                },
+                title="林地最高高度统计",
+            ),
+        ]
+        plan.missing_requirements = []
+        plan.tool_requests = []
+        height_label = "nDSM/CHM" if input_is_height else "DSM-DTM"
+        plan.assumptions = [
+            f"已自动识别光学输入：{optical_label}",
+            f"已按目录文件名自动识别 {height_label} 高度数据 {Path(next(asset.uri for asset in task.inputs if asset.id == surface_id)).name}",
         ]
 
     @staticmethod
@@ -1269,7 +1482,9 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 continue
             try:
                 import rasterio
-
+            except ImportError:
+                continue
+            try:
                 with rasterio.open(path) as source:
                     if source.crs:
                         asset.crs = str(source.crs)
@@ -1589,7 +1804,10 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         ]
         keywords = keyword_map.get(capability, ())
         preferred = [asset for asset in raster_candidates if any(word in f"{asset.id} {asset.role}".lower() for word in keywords)]
-        return (preferred or raster_candidates)[0].id if (preferred or raster_candidates) else None
+        if preferred:
+            return preferred[0].id
+        raster_files = [asset for asset in raster_candidates if asset.kind.value == "raster"]
+        return (raster_files or raster_candidates)[0].id if (raster_files or raster_candidates) else None
 
     @staticmethod
     def _walk_values(value: Any) -> list[Any]:

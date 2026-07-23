@@ -38,6 +38,59 @@ def _raster_files(value: Any, recursive: bool = True) -> list[Path]:
     return sorted(item for item in iterator if item.is_file() and item.suffix.lower() in RASTER_SUFFIXES)
 
 
+def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
+    """Build a lightweight directory of links for a selected raster batch."""
+    value = inputs.get("rasters") if inputs.get("rasters") is not None else inputs.get("input")
+    if value is None:
+        raise NeedsInputError("影像汇集缺少栅格输入")
+    rasters = _raster_files(value, recursive=bool(arguments.get("recursive", True)))
+    if not rasters:
+        raise NeedsInputError("影像汇集没有发现可处理的栅格")
+    output_dir = Path(context.output_dir) / context.node_id / "rasters"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    linked: list[str] = []
+
+    def link_file(source: Path, target: Path) -> None:
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        try:
+            target.symlink_to(source.resolve())
+        except OSError:
+            try:
+                target.hardlink_to(source)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"无法为模型创建轻量影像输入目录：{source}；请确保输入和输出位于共享文件系统并允许创建符号链接"
+                ) from exc
+
+    used_names: set[str] = set()
+    for index, source in enumerate(rasters, start=1):
+        name = source.name
+        if name.lower() in used_names:
+            name = f"{index}_{name}"
+        used_names.add(name.lower())
+        target = output_dir / name
+        link_file(source, target)
+        linked.append(str(source))
+        if bool(arguments.get("include_sidecars", True)):
+            for suffix in (".aux.xml", ".ovr"):
+                sidecar = Path(f"{source}{suffix}")
+                if sidecar.is_file():
+                    link_file(sidecar, Path(f"{target}{suffix}"))
+
+    return ToolResult(
+        artifacts=[
+            Artifact(
+                id=f"{context.node_id}_raster_directory",
+                uri=str(output_dir),
+                kind=AssetKind.directory,
+                title="模型批量影像输入目录",
+            )
+        ],
+        metrics={"raster_count": len(rasters), "sources": linked},
+    )
+
+
 def raster_overlap_area(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
     """Calculate the exact intersection of two georeferenced raster footprints."""
     try:
