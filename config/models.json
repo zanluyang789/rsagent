@@ -81,6 +81,12 @@
               "host_path": "/home/192.168.200.41/share",
               "mount_path": "/41/share",
               "type": "DirectoryOrCreate"
+            },
+            {
+              "name": "bao1-data",
+              "host_path": "/home/192.168.200.41/bao1",
+              "mount_path": "/41/bao1",
+              "type": "Directory"
             }
           ],
           "shm": {"mount_path": "/dev/shm"}
@@ -158,6 +164,12 @@
               "host_path": "/home/192.168.200.41/share",
               "mount_path": "/41/share",
               "type": "DirectoryOrCreate"
+            },
+            {
+              "name": "bao1-data",
+              "host_path": "/home/192.168.200.41/bao1",
+              "mount_path": "/41/bao1",
+              "type": "Directory"
             }
           ]
         }

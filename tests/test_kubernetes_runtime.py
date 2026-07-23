@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent.config import Settings
-from agent.kubernetes_runtime import KubernetesJobRuntime
+from agent.kubernetes_runtime import KubernetesJobRuntime, KubernetesRuntimeError
 
 
 def test_ascend_job_manifest_matches_registered_resources(tmp_path: Path) -> None:
@@ -52,3 +52,35 @@ def test_ascend_job_manifest_matches_registered_resources(tmp_path: Path) -> Non
     assert environment["DATA_OUTPUT_DIR"] == "/41/share/output"
     assert any(item["mountPath"] == "/41/share" for item in container["volumeMounts"])
     assert any(item["mountPath"] == "/dev/shm" for item in container["volumeMounts"])
+
+
+def test_unmounted_model_input_path_is_rejected_before_job_submission() -> None:
+    environment = [
+        {"name": "DATA_INPUT_DIR1", "value": "/41/bao1/input.tif"},
+        {"name": "DATA_OUTPUT_DIR", "value": "/41/share/output"},
+    ]
+    mounts = [{"name": "shared-data", "mountPath": "/41/share"}]
+
+    try:
+        KubernetesJobRuntime._validate_mounted_paths(environment, mounts)
+    except KubernetesRuntimeError as exc:
+        message = str(exc)
+    else:
+        raise AssertionError("expected an unmounted model input to be rejected")
+
+    assert "DATA_INPUT_DIR1=/41/bao1/input.tif" in message
+    assert str(Path("/41/share")) in message
+
+
+def test_multiple_model_data_mounts_cover_input_and_output_paths() -> None:
+    environment = [
+        {"name": "DATA_INPUT_DIR1", "value": "/41/bao1/input.tif"},
+        {"name": "DATA_OUTPUT_DIR", "value": "/41/share/output"},
+        {"name": "PATH_WORKING", "value": "/41/share/output/working"},
+    ]
+    mounts = [
+        {"name": "shared-data", "mountPath": "/41/share"},
+        {"name": "bao1-data", "mountPath": "/41/bao1"},
+    ]
+
+    KubernetesJobRuntime._validate_mounted_paths(environment, mounts)

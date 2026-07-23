@@ -80,6 +80,7 @@ class KubernetesJobRuntime:
                     },
                 }
             )
+        self._validate_mounted_paths(env, volume_mounts)
         shm = config.get("shm")
         if shm:
             volume_mounts.append({"name": "dshm", "mountPath": str(shm.get("mount_path") or "/dev/shm")})
@@ -135,6 +136,36 @@ class KubernetesJobRuntime:
             },
             "spec": job_spec,
         }
+
+    @staticmethod
+    def _validate_mounted_paths(environment: list[dict[str, str]], volume_mounts: list[dict[str, Any]]) -> None:
+        """Reject model Jobs whose declared input/output paths are invisible inside the child Pod."""
+        path_variables = {
+            "DATA_INPUT_DIR1",
+            "DATA_INPUT_DIR2",
+            "DATA_INPUT_DIR3",
+            "DATA_INPUT_DIR4",
+            "DATA_OUTPUT_DIR",
+            "PATH_OUTPUT",
+            "PATH_WORKING",
+        }
+        mount_paths = [Path(str(item["mountPath"])) for item in volume_mounts if item.get("mountPath")]
+        missing: list[str] = []
+        for item in environment:
+            name = str(item.get("name") or "")
+            value = str(item.get("value") or "")
+            if name not in path_variables or not value.startswith("/"):
+                continue
+            path = Path(value)
+            if not any(path == mount or path.is_relative_to(mount) for mount in mount_paths):
+                missing.append(f"{name}={value}")
+        if missing:
+            visible = ", ".join(str(path) for path in mount_paths) or "<none>"
+            raise KubernetesRuntimeError(
+                "模型 Kubernetes Job 的路径未被卷挂载覆盖："
+                f"{', '.join(missing)}；当前可见挂载：{visible}。"
+                "请在模型 metadata.kubernetes.host_paths 中增加对应 host_path/mount_path"
+            )
 
     def _wait(self, namespace: str, job_name: str, timeout: int, output_dir: Path, model_id: str) -> None:
         deadline = time.monotonic() + timeout
