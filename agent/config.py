@@ -53,6 +53,7 @@ class Settings:
     generated_tool_max_rounds: int = 1
     system_ingest_endpoint: str | None = None
     system_ingest_token: str | None = None
+    resume_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -101,6 +102,7 @@ class Settings:
             generated_tool_max_rounds=int(os.getenv("GENERATED_TOOL_MAX_ROUNDS", "1")),
             system_ingest_endpoint=os.getenv("SYSTEM_INGEST_ENDPOINT"),
             system_ingest_token=os.getenv("SYSTEM_INGEST_TOKEN"),
+            resume_enabled=_bool(os.getenv("AGENT_RESUME_ENABLED"), True),
         )
 
     @property

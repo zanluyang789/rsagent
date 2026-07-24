@@ -1,4 +1,5 @@
 from agent.platform_job import build_platform_message, platform_job_requested
+from agent.config import Settings
 
 
 def test_platform_job_auto_detection_and_message_mapping() -> None:
@@ -32,6 +33,12 @@ def test_explicit_kafka_mode_disables_platform_auto_detection() -> None:
     }
 
     assert not platform_job_requested(env)
+
+
+def test_resume_can_be_disabled_by_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_RESUME_ENABLED", "false")
+
+    assert Settings.from_env().resume_enabled is False
 
 
 def test_platform_asset_descriptor_resolves_single_shapefile(tmp_path) -> None:
