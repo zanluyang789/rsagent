@@ -12,8 +12,11 @@
 - 矢量平滑、合并、面积筛选、缓冲套合、面积字段、拓扑修复、重投影、数量/面积统计、停车利用率。
 - NDVI 分块计算及 `<0.2`、`0.2–0.5`、`>0.5` 分级统计。
 - 耕地坡度/NDVI 任务会自动区分多景 Tile、地面 DEM/DTM、nDSM 和预计算 NDVI：七分类模型只接收
-  光学 Tile；坡度只使用地面 DEM/DTM，并按 `<15°`、`15–25°`、`>25°` 输出分级 Shapefile 和面积；
+  光学 Tile；坡度优先使用地面 DEM/DTM，并按 `<15°`、`15–25°`、`>25°` 输出分级 Shapefile 和面积；
   NDVI 只在提取出的耕地范围内按 `<0.2`、`0.2–0.5`、`>0.5` 统计长势并输出 Shapefile。
+- 耕地坡度优先使用 DEM/DTM；只有 DSM 时自动采用降级策略，默认执行约10m、2次地表均值平滑后
+  计算近似坡度，并在 `slope_src`、指标、成果标题和报告中标记“DSM估算”。同时输出平滑后的 DSM
+  便于复核；该结果仅用于探索性筛查。nDSM/CHM 不包含地形趋势，仍不会用于坡度估算。
 - 未上传预计算 NDVI 时，可从单景或多景多光谱 Tile 批量计算；红光/近红外优先读取波段描述和颜色
   解释自动识别，无法可靠识别时才要求 `red_band`/`nir_band`。预计算 NDVI 支持标准 `[-1,1]` 值域、
   栅格 Scale/Offset 以及常见 `DN×0.0001` 整数编码，换算依据写入报告。
@@ -107,7 +110,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.22-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -143,7 +146,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.22-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -151,7 +154,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.22-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

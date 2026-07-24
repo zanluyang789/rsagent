@@ -666,7 +666,32 @@ def test_cropland_slope_does_not_treat_ndsm_as_ground_dem(tmp_path: Path) -> Non
     plan = _cropland_directory_planner(tmp_path).plan(task)
 
     assert all(node.tool != "cropland_slope_classify" for node in plan.nodes)
-    assert any("nDSM/CHM/DSM 不能代表地形坡度" in item for item in plan.missing_requirements)
+    assert any("只有 nDSM/CHM" in item for item in plan.missing_requirements)
+
+
+def test_cropland_slope_uses_smoothed_dsm_as_explicit_fallback(tmp_path: Path) -> None:
+    source = tmp_path / "dsm-fallback"
+    source.mkdir()
+    (source / "Tile_9_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (source / "surface_DSM.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "cropland-slope-dsm",
+            "messageContent": {
+                "prompt": "提取Tile数据里面的耕地，结合 lidar 坡度分析，按15和25度分类",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = _cropland_directory_planner(tmp_path).plan(task)
+
+    slope = next(node for node in plan.nodes if node.tool == "cropland_slope_classify")
+    assert slope.arguments["surface_fallback"] is True
+    assert slope.arguments["surface_smoothing_m"] == 10.0
+    assert slope.arguments["surface_smoothing_passes"] == 2
+    assert any("DSM估算" in item for item in plan.assumptions)
+    assert not plan.missing_requirements
 
 
 def test_mixed_directory_uses_precomputed_ndvi_inside_cropland(tmp_path: Path) -> None:

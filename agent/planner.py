@@ -53,7 +53,7 @@ class Planner:
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 参数协商遵循“能默认则默认、能自适应则自适应、无法科学推定才询问”：已写入节点且数值有效的行业通用/探索性默认值不得同时放入 missing_requirements，应写入 assumptions 并继续执行。郁闭度默认冠层最低高度2m、分级阈值0.4/0.7；耕地坡度默认15°/25°；乔灌草高度分层默认0.5m/3m；作物长势缺少物候阈值时按本批平均株高33%/67%分位数相对分级。洪水设计水位、土方基准面、船只固定尺寸口径等无法从数据可靠推定的关键业务参数仍需写入 missing_requirements。
-耕地 NDVI 任务应先提取耕地，再使用 cropland_ndvi_classify 将连续值 NDVI 限制到耕地范围并按0.2/0.5分级、统计面积和输出矢量。已有 NDVI 栅格直接使用；否则先用 raster_ndvi 从多光谱影像计算。红光/近红外波段可由工具读取元数据自动识别，只有数据本身无法识别时才向用户询问。地形坡度必须使用 DEM/DTM，不得使用 DSM/nDSM/CHM。
+耕地 NDVI 任务应先提取耕地，再使用 cropland_ndvi_classify 将连续值 NDVI 限制到耕地范围并按0.2/0.5分级、统计面积和输出矢量。已有 NDVI 栅格直接使用；否则先用 raster_ndvi 从多光谱影像计算。红光/近红外波段可由工具读取元数据自动识别，只有数据本身无法识别时才向用户询问。地形坡度优先使用 DEM/DTM；只有 DSM 时可设置 surface_fallback=true，经约10m地表平滑后输出明确标记的探索性估算。nDSM/CHM 是相对高度，不得用于恢复地形坡度。
 只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
 建筑物按面积分为大中小时，用户未给 small_max 和 medium_max 可使用 vector_size_classify 的 quantile 模式，按本批建筑面积 33%/67% 分位数自动确定阈值，不要因此写入 missing_requirements。船只等固定行业口径仍需用户提供阈值。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
@@ -1287,6 +1287,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             )
             dem_ref: str | None = f"asset:{dem_id}" if dem_id else None
             dem_dependencies: list[str] = []
+            surface_fallback = False
             if dem_ref is None:
                 pointcloud_id = self._asset_by_role(
                     task,
@@ -1309,10 +1310,33 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     dem_ref = "node:cropland_dem"
                     dem_dependencies = ["cropland_dem"]
                 else:
-                    missing.append(
-                        "耕地坡度分析需要地面 DEM/DTM；nDSM/CHM/DSM 不能代表地形坡度。"
-                        "请上传 DEM/DTM，或提供 LiDAR 点云并注册 lidar_dem_generation"
+                    dsm_asset = next(
+                        (
+                            asset
+                            for asset in task.inputs
+                            if asset.kind.value == "raster"
+                            and (
+                                asset.role.lower() == "lidar_dsm"
+                                or (
+                                    "dsm" in f"{asset.id} {asset.role} {Path(asset.uri).stem}".lower()
+                                    and "ndsm" not in f"{asset.id} {asset.role} {Path(asset.uri).stem}".lower()
+                                )
+                            )
+                        ),
+                        None,
                     )
+                    if dsm_asset is not None and bool(task.parameters.get("allow_dsm_slope", True)):
+                        dem_ref = f"asset:{dsm_asset.id}"
+                        surface_fallback = True
+                        assumptions.append(
+                            f"缺少 DEM/DTM，使用 DSM {Path(dsm_asset.uri).name} 经地表平滑后估算坡度；"
+                            "该结果仅用于探索性筛查，输出会标记为DSM估算"
+                        )
+                    else:
+                        missing.append(
+                            "耕地坡度分析需要 DEM/DTM 或 DSM。当前只有 nDSM/CHM 时无法恢复地形趋势；"
+                            "请上传 DEM/DTM/DSM，或提供 LiDAR 点云并注册 lidar_dem_generation"
+                        )
             if dem_ref is not None:
                 thresholds = task.parameters.get("slope_thresholds") or [15, 25]
                 default_slope_labels = [
@@ -1333,9 +1357,16 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                                 default_slope_labels,
                             ),
                             "area_crs": task.parameters.get("area_crs"),
+                            "surface_fallback": surface_fallback,
+                            "surface_smoothing_m": float(task.parameters.get("surface_smoothing_m", 10.0)),
+                            "surface_smoothing_passes": int(task.parameters.get("surface_smoothing_passes", 2)),
                             "format": "shp",
                         },
-                        title="耕地坡度三级分类、面积统计及 Shapefile",
+                        title=(
+                            "DSM平滑估算耕地坡度、三级分类及面积统计"
+                            if surface_fallback
+                            else "耕地坡度三级分类、面积统计及 Shapefile"
+                        ),
                     )
                 )
                 intents.extend(["耕地坡度三级分类", "统计各级面积"])

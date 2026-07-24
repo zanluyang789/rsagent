@@ -290,6 +290,39 @@ def vegetation_zonal_metrics(context: ToolContext, inputs: dict[str, Any], argum
     )
 
 
+def _nan_box_mean(values: Any, radius: int) -> Any:
+    """NaN-aware square mean filter implemented with integral images."""
+    import numpy as np
+
+    radius = max(0, int(radius))
+    data = np.asarray(values, dtype="float64")
+    if radius == 0:
+        return data.copy()
+    finite = np.isfinite(data)
+    weighted = np.where(finite, data, 0.0)
+    weights = finite.astype("float64")
+
+    def window_sum(array: Any) -> Any:
+        padded = np.pad(array, ((radius, radius), (radius, radius)), mode="constant")
+        integral = np.pad(padded, ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+        size = radius * 2 + 1
+        return (
+            integral[size:, size:]
+            - integral[:-size, size:]
+            - integral[size:, :-size]
+            + integral[:-size, :-size]
+        )
+
+    sums = window_sum(weighted)
+    counts = window_sum(weights)
+    return np.divide(
+        sums,
+        counts,
+        out=np.full(data.shape, np.nan, dtype="float64"),
+        where=counts > 0,
+    )
+
+
 def cropland_slope_classify(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
     gpd, np, rasterio = _imports()
     from rasterio.features import geometry_mask, shapes
@@ -306,6 +339,11 @@ def cropland_slope_classify(context: ToolContext, inputs: dict[str, Any], argume
         raise ValueError("slope_thresholds 必须是两个升序角度阈值")
     low, high = float(thresholds[0]), float(thresholds[1])
     labels = arguments.get("class_labels") or [f"<{low:g}°", f"{low:g}-{high:g}°", f">{high:g}°"]
+    surface_fallback = bool(arguments.get("surface_fallback", False))
+    smoothing_m = float(arguments.get("surface_smoothing_m", 10.0))
+    smoothing_passes = max(1, int(arguments.get("surface_smoothing_passes", 2)))
+    if surface_fallback and smoothing_m <= 0:
+        raise ValueError("DSM 近似坡度的 surface_smoothing_m 必须大于0")
     cropland = gpd.read_file(_uri(cropland_value))
     if cropland.empty:
         raise NeedsInputError("耕地矢量为空")
@@ -332,7 +370,18 @@ def cropland_slope_classify(context: ToolContext, inputs: dict[str, Any], argume
         valid = inside & (~np.ma.getmaskarray(dem)) & np.isfinite(dem.data)
         y_resolution = abs(transform.e)
         x_resolution = abs(transform.a)
-        gradient_y, gradient_x = np.gradient(dem.filled(np.nan), y_resolution, x_resolution)
+        elevation = dem.filled(np.nan)
+        smoothing_radius_pixels = 0
+        if surface_fallback:
+            mean_resolution = max((x_resolution + y_resolution) / 2.0, 1e-9)
+            smoothing_radius_pixels = max(1, int(math.ceil(smoothing_m / (2.0 * mean_resolution))))
+            smoothing_radius_pixels = min(
+                smoothing_radius_pixels,
+                max(1, min(elevation.shape) // 4),
+            )
+            for _ in range(smoothing_passes):
+                elevation = _nan_box_mean(elevation, smoothing_radius_pixels)
+        gradient_y, gradient_x = np.gradient(elevation, y_resolution, x_resolution)
         slope = np.degrees(np.arctan(np.hypot(gradient_x, gradient_y)))
         valid &= np.isfinite(slope)
         classes = np.zeros(dem.shape, dtype="uint8")
@@ -344,13 +393,36 @@ def cropland_slope_classify(context: ToolContext, inputs: dict[str, Any], argume
             class_id = int(value)
             geom = shape(geometry).intersection(union)
             if not geom.is_empty:
-                records.append({"class_id": class_id, "slope_cls": str(labels[class_id - 1]), "geometry": geom})
+                records.append(
+                    {
+                        "class_id": class_id,
+                        "slope_cls": str(labels[class_id - 1]),
+                        "slope_src": "DSM估算" if surface_fallback else "DEM/DTM",
+                        "geometry": geom,
+                    }
+                )
         raster_output = Path(context.output_dir) / context.node_id / "slope_class.tif"
         raster_output.parent.mkdir(parents=True, exist_ok=True)
         profile = src.profile.copy()
         profile.update(driver="GTiff", width=int(window.width), height=int(window.height), transform=transform, count=1, dtype="uint8", nodata=0, compress="deflate")
         with rasterio.open(raster_output, "w", **profile) as dst:
             dst.write(classes, 1)
+        smoothed_surface_output: Path | None = None
+        if surface_fallback:
+            smoothed_surface_output = raster_output.with_name("dsm_smoothed_for_slope.tif")
+            surface_profile = src.profile.copy()
+            surface_profile.update(
+                driver="GTiff",
+                width=int(window.width),
+                height=int(window.height),
+                transform=transform,
+                count=1,
+                dtype="float32",
+                nodata=-9999.0,
+                compress="deflate",
+            )
+            with rasterio.open(smoothed_surface_output, "w", **surface_profile) as dst:
+                dst.write(np.where(np.isfinite(elevation), elevation, -9999.0).astype("float32"), 1)
     if not records:
         raise NeedsInputError("耕地范围内没有有效坡度像元")
     pieces = gpd.GeoDataFrame(records, geometry="geometry", crs=src.crs)
@@ -362,16 +434,46 @@ def cropland_slope_classify(context: ToolContext, inputs: dict[str, Any], argume
     output = _output_path(context, {**arguments, "format": arguments.get("format", "shp")}, "cropland_slope", ".shp")
     _write_vector(result, output)
     artifacts = [
-        _artifact(output, "耕地坡度三级分类"),
-        Artifact(id=f"{context.node_id}_slope_raster", uri=str(raster_output), kind=AssetKind.raster, media_type="image/tiff; application=geotiff", title="耕地坡度分级栅格"),
+        _artifact(output, "耕地坡度三级分类（DSM估算）" if surface_fallback else "耕地坡度三级分类"),
+        Artifact(
+            id=f"{context.node_id}_slope_raster",
+            uri=str(raster_output),
+            kind=AssetKind.raster,
+            media_type="image/tiff; application=geotiff",
+            title="耕地坡度分级栅格（DSM估算）" if surface_fallback else "耕地坡度分级栅格",
+        ),
     ]
+    if surface_fallback and smoothed_surface_output is not None:
+        artifacts.append(
+            Artifact(
+                id=f"{context.node_id}_smoothed_dsm",
+                uri=str(smoothed_surface_output),
+                kind=AssetKind.raster,
+                media_type="image/tiff; application=geotiff",
+                title="坡度估算使用的平滑DSM",
+            )
+        )
     packaged = _package_shapefile(output)
     if packaged:
         artifacts.append(packaged)
+    warnings = list(area_warnings)
+    if surface_fallback:
+        warnings.append(
+            f"缺少地面 DEM/DTM，已对 DSM 进行约 {smoothing_m:g}m、"
+            f"{smoothing_passes} 次均值平滑后估算坡度；该结果受地物残留影响，仅用于探索性筛查"
+        )
     return ToolResult(
         artifacts=artifacts,
-        metrics={"slope_thresholds_deg": [low, high], "area_by_class_m2": area_by_class, "area_crs": used_crs},
-        warnings=area_warnings,
+        metrics={
+            "slope_thresholds_deg": [low, high],
+            "area_by_class_m2": area_by_class,
+            "area_crs": used_crs,
+            "elevation_source": "dsm_surface_approximation" if surface_fallback else "terrain_dem_dtm",
+            "surface_smoothing_m": smoothing_m if surface_fallback else None,
+            "surface_smoothing_radius_pixels": smoothing_radius_pixels if surface_fallback else None,
+            "surface_smoothing_passes": smoothing_passes if surface_fallback else None,
+        },
+        warnings=warnings,
     )
 
 
