@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..registry import ToolContext
+from ..registry import NeedsInputError, ToolContext
 from ..schemas import Artifact, AssetKind, ToolResult
 
 
@@ -425,59 +426,233 @@ def vector_count_within(context: ToolContext, inputs: dict[str, Any], arguments:
     return ToolResult(artifacts=[_artifact(output, "分区计数结果")], metrics=metrics)
 
 
+def _raster_input_paths(value: Any) -> list[Path]:
+    raster_suffixes = {".tif", ".tiff", ".img", ".vrt", ".jp2"}
+    paths: list[Path] = []
+    seen: set[str] = set()
+
+    def add(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                add(child)
+            return
+        if isinstance(item, dict):
+            artifacts = item.get("artifacts")
+            if artifacts is not None:
+                add(artifacts)
+                return
+            uri = item.get("uri") or item.get("path")
+        else:
+            artifacts = getattr(item, "artifacts", None)
+            if artifacts is not None:
+                add(artifacts)
+                return
+            uri = getattr(item, "uri", None)
+        path = Path(str(uri if uri is not None else item))
+        candidates = (
+            sorted(
+                candidate
+                for candidate in path.rglob("*")
+                if candidate.is_file() and candidate.suffix.lower() in raster_suffixes
+            )
+            if path.is_dir()
+            else [path]
+        )
+        for candidate in candidates:
+            if candidate.suffix.lower() not in raster_suffixes:
+                continue
+            key = str(candidate.resolve())
+            if key not in seen:
+                seen.add(key)
+                paths.append(candidate)
+
+    add(value)
+    if not paths:
+        raise ValueError("NDVI 输入中没有找到 tif/tiff/img/vrt/jp2 栅格")
+    return paths
+
+
+def _detect_ndvi_bands(source: Any, arguments: dict[str, Any]) -> tuple[int, int, str]:
+    explicit_nir = arguments.get("nir_band")
+    explicit_red = arguments.get("red_band")
+    if explicit_nir is not None and explicit_red is not None:
+        return int(explicit_nir), int(explicit_red), "task_parameters"
+
+    descriptions = [str(item or "").strip().lower() for item in (source.descriptions or ())]
+    nir_terms = ("nir", "near infrared", "near-infrared", "近红外")
+    red_terms = ("red", "红光")
+    detected_nir = next(
+        (index for index, text in enumerate(descriptions, 1) if any(term in text for term in nir_terms)),
+        None,
+    )
+    detected_red = next(
+        (
+            index
+            for index, text in enumerate(descriptions, 1)
+            if any(term in text for term in red_terms)
+            and not any(term in text.replace(" ", "") for term in ("infrared", "nir", "rededge", "近红外"))
+        ),
+        None,
+    )
+    color_interpretations = [
+        str(getattr(item, "name", item)).lower().split(".")[-1]
+        for item in (source.colorinterp or ())
+    ]
+    if detected_red is None:
+        detected_red = next(
+            (index for index, value in enumerate(color_interpretations, 1) if value == "red"),
+            None,
+        )
+    if detected_nir is None and int(source.count) == 4 and detected_red is not None:
+        undefined = [
+            index
+            for index, value in enumerate(color_interpretations, 1)
+            if value in {"undefined", "gray"} and index != detected_red
+        ]
+        if len(undefined) == 1:
+            detected_nir = undefined[0]
+        elif detected_red in {1, 3}:
+            detected_nir = 4
+
+    nir_band = int(explicit_nir) if explicit_nir is not None else detected_nir
+    red_band = int(explicit_red) if explicit_red is not None else detected_red
+    if nir_band is None or red_band is None:
+        raise NeedsInputError(
+            f"{getattr(source, 'name', '多光谱影像')} 无法可靠自动识别红光/近红外波段；"
+            "请提供 red_band 和 nir_band（从1开始），或上传已经计算好的 NDVI 栅格"
+        )
+    return int(nir_band), int(red_band), "band_metadata"
+
+
 def raster_ndvi(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
     try:
         import numpy as np
         import rasterio
     except ImportError as exc:
         raise RuntimeError("NDVI 工具需要 numpy 和 rasterio") from exc
-    source = Path(_uri(inputs["input"]))
-    nir_band = int(arguments["nir_band"])
-    red_band = int(arguments["red_band"])
+
+    sources = _raster_input_paths(inputs["input"])
     low = float(arguments.get("low_threshold", 0.2))
     high = float(arguments.get("high_threshold", 0.5))
-    ndvi_path = _output_path(context, {**arguments, "format": ".tif"}, "ndvi", ".tif")
-    class_path = ndvi_path.with_name(f"{ndvi_path.stem}_class.tif")
+    if not -1 <= low < high <= 1:
+        raise ValueError("NDVI 分级阈值必须是 -1 到 1 之间的两个升序数值")
     counts = {"裸土或病害": 0, "长势一般": 0, "长势良好": 0}
     valid_count = 0
-    with rasterio.open(source) as src:
-        if max(nir_band, red_band) > src.count:
-            raise ValueError(f"band index exceeds raster band count {src.count}")
-        float_profile = src.profile.copy()
-        float_profile.update(count=1, dtype="float32", nodata=-9999.0, compress="deflate")
-        class_profile = src.profile.copy()
-        class_profile.update(count=1, dtype="uint8", nodata=255, compress="deflate")
-        with rasterio.open(ndvi_path, "w", **float_profile) as ndvi_dst, rasterio.open(class_path, "w", **class_profile) as class_dst:
-            for _, window in src.block_windows(nir_band):
-                nir = src.read(nir_band, window=window, masked=True).astype("float32")
-                red = src.read(red_band, window=window, masked=True).astype("float32")
-                denominator = nir + red
-                mask = np.ma.getmaskarray(nir) | np.ma.getmaskarray(red) | np.isclose(denominator.filled(0), 0)
-                value = np.divide((nir - red).filled(0), denominator.filled(1), out=np.zeros(nir.shape, dtype="float32"), where=~mask)
-                value = np.clip(value, -1, 1)
-                classified = np.full(value.shape, 255, dtype="uint8")
-                classified[(value < low) & ~mask] = 1
-                classified[(value >= low) & (value <= high) & ~mask] = 2
-                classified[(value > high) & ~mask] = 3
-                out_ndvi = np.where(mask, -9999.0, value).astype("float32")
-                ndvi_dst.write(out_ndvi, 1, window=window)
-                class_dst.write(classified, 1, window=window)
-                counts["裸土或病害"] += int(np.count_nonzero(classified == 1))
-                counts["长势一般"] += int(np.count_nonzero(classified == 2))
-                counts["长势良好"] += int(np.count_nonzero(classified == 3))
-                valid_count += int(np.count_nonzero(classified != 255))
-        pixel_area = abs(src.transform.a * src.transform.e)
-        projected = bool(src.crs and src.crs.is_projected)
-    metrics: dict[str, Any] = {"valid_pixel_count": valid_count, "class_pixel_count": counts, "thresholds": [low, high]}
+    area_counts = {key: 0.0 for key in counts}
+    all_projected = True
+    per_source: list[dict[str, Any]] = []
+    artifacts: list[Artifact] = []
+    output_root = Path(context.output_dir) / context.node_id
+    output_root.mkdir(parents=True, exist_ok=True)
+    used_stems: set[str] = set()
+
+    for source_index, source in enumerate(sources, 1):
+        with rasterio.open(source) as src:
+            nir_band, red_band, band_source = _detect_ndvi_bands(src, arguments)
+            if max(nir_band, red_band) > src.count:
+                raise ValueError(f"{source}: 波段编号超过影像波段数 {src.count}")
+            safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem).strip("_") or f"image_{source_index}"
+            candidate = f"{safe_stem}_ndvi"
+            suffix = 2
+            while candidate in used_stems:
+                candidate = f"{safe_stem}_ndvi_{suffix}"
+                suffix += 1
+            used_stems.add(candidate)
+            ndvi_path = output_root / f"{candidate}.tif"
+            class_path = output_root / f"{candidate}_class.tif"
+            float_profile = src.profile.copy()
+            float_profile.update(count=1, dtype="float32", nodata=-9999.0, compress="deflate")
+            class_profile = src.profile.copy()
+            class_profile.update(count=1, dtype="uint8", nodata=255, compress="deflate")
+            source_counts = {key: 0 for key in counts}
+            source_valid = 0
+            with rasterio.open(ndvi_path, "w", **float_profile) as ndvi_dst, rasterio.open(
+                class_path,
+                "w",
+                **class_profile,
+            ) as class_dst:
+                for _, window in src.block_windows(nir_band):
+                    nir = src.read(nir_band, window=window, masked=True).astype("float32")
+                    red = src.read(red_band, window=window, masked=True).astype("float32")
+                    denominator = nir + red
+                    mask = (
+                        np.ma.getmaskarray(nir)
+                        | np.ma.getmaskarray(red)
+                        | np.isclose(denominator.filled(0), 0)
+                    )
+                    value = np.divide(
+                        (nir - red).filled(0),
+                        denominator.filled(1),
+                        out=np.zeros(nir.shape, dtype="float32"),
+                        where=~mask,
+                    )
+                    value = np.clip(value, -1, 1)
+                    classified = np.full(value.shape, 255, dtype="uint8")
+                    classified[(value < low) & ~mask] = 1
+                    classified[(value >= low) & (value <= high) & ~mask] = 2
+                    classified[(value > high) & ~mask] = 3
+                    ndvi_dst.write(np.where(mask, -9999.0, value).astype("float32"), 1, window=window)
+                    class_dst.write(classified, 1, window=window)
+                    for class_id, label in enumerate(counts, 1):
+                        amount = int(np.count_nonzero(classified == class_id))
+                        source_counts[label] += amount
+                        counts[label] += amount
+                    amount_valid = int(np.count_nonzero(classified != 255))
+                    source_valid += amount_valid
+                    valid_count += amount_valid
+            pixel_area = abs(src.transform.a * src.transform.e)
+            projected = bool(src.crs and src.crs.is_projected)
+            if projected:
+                for label, amount in source_counts.items():
+                    area_counts[label] += amount * pixel_area
+            else:
+                all_projected = False
+            per_source.append(
+                {
+                    "source": str(source),
+                    "red_band": red_band,
+                    "nir_band": nir_band,
+                    "band_source": band_source,
+                    "valid_pixel_count": source_valid,
+                    "class_pixel_count": source_counts,
+                    "projected_area_available": projected,
+                }
+            )
+            artifacts.extend(
+                [
+                    Artifact(
+                        id=ndvi_path.stem,
+                        uri=str(ndvi_path),
+                        kind=AssetKind.raster,
+                        media_type="image/tiff; application=geotiff",
+                        title="NDVI",
+                        metadata={"source": str(source), "product": "ndvi"},
+                    ),
+                    Artifact(
+                        id=class_path.stem,
+                        uri=str(class_path),
+                        kind=AssetKind.raster,
+                        media_type="image/tiff; application=geotiff",
+                        title="NDVI 长势分级",
+                        metadata={"source": str(source), "product": "ndvi_class"},
+                    ),
+                ]
+            )
+
+    metrics: dict[str, Any] = {
+        "source_count": len(sources),
+        "valid_pixel_count": valid_count,
+        "class_pixel_count": counts,
+        "thresholds": [low, high],
+        "per_source": per_source,
+    }
     warnings: list[str] = []
-    if projected:
-        metrics["class_area_m2"] = {key: value * pixel_area for key, value in counts.items()}
+    if all_projected:
+        metrics["class_area_m2"] = area_counts
     else:
-        warnings.append("栅格不是投影坐标系，未把像元数换算为平方米")
-    artifacts = [
-        Artifact(id=ndvi_path.stem, uri=str(ndvi_path), kind=AssetKind.raster, media_type="image/tiff; application=geotiff", title="NDVI"),
-        Artifact(id=class_path.stem, uri=str(class_path), kind=AssetKind.raster, media_type="image/tiff; application=geotiff", title="NDVI 长势分级"),
-    ]
+        warnings.append("至少一景栅格不是投影坐标系，整景像元统计未统一换算为平方米")
     return ToolResult(artifacts=artifacts, metrics=metrics, warnings=warnings)
 
 

@@ -11,6 +11,12 @@
 - 智能体容器可通过 Docker Socket 自动拉起、检查、复用后台推理服务，也可运行一次性模型容器。
 - 矢量平滑、合并、面积筛选、缓冲套合、面积字段、拓扑修复、重投影、数量/面积统计、停车利用率。
 - NDVI 分块计算及 `<0.2`、`0.2–0.5`、`>0.5` 分级统计。
+- 耕地坡度/NDVI 任务会自动区分多景 Tile、地面 DEM/DTM、nDSM 和预计算 NDVI：七分类模型只接收
+  光学 Tile；坡度只使用地面 DEM/DTM，并按 `<15°`、`15–25°`、`>25°` 输出分级 Shapefile 和面积；
+  NDVI 只在提取出的耕地范围内按 `<0.2`、`0.2–0.5`、`>0.5` 统计长势并输出 Shapefile。
+- 未上传预计算 NDVI 时，可从单景或多景多光谱 Tile 批量计算；红光/近红外优先读取波段描述和颜色
+  解释自动识别，无法可靠识别时才要求 `red_band`/`nir_band`。预计算 NDVI 支持标准 `[-1,1]` 值域、
+  栅格 Scale/Offset 以及常见 `DN×0.0001` 整数编码，换算依据写入报告。
 - 七分类模型支持一次输入多景影像；模型返回的全部分类 TIFF 会逐景完成建筑、道路等按值矢量化，再汇总并分别导出带 `source` 影像来源字段的完整矢量成果。
 - 单目录两个 TIFF 可自动检查覆盖范围是否相交，输出相交区矢量、面积及相对双方的覆盖比例。
 - 同一输入目录同时包含光学影像和 `nDSM/CHM/DSM/DTM` 时，会按文件名自动识别数据角色；例如
@@ -101,7 +107,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -137,7 +143,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -145,7 +151,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.21-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

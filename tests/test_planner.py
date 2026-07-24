@@ -594,3 +594,135 @@ def test_critical_flood_level_is_not_removed_by_default_policy() -> None:
     Planner._accept_executable_default_parameters(task, plan)
 
     assert plan.missing_requirements == [requirement]
+
+
+def _cropland_directory_planner(tmp_path: Path) -> Planner:
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [
+            ModelSpec(
+                id="all-class",
+                title="七分类",
+                capabilities=["cultivated_land_segmentation"],
+                output_kind="raster",
+            )
+        ]
+    )
+    return Planner(settings, build_tool_registry(), models)
+
+
+def test_mixed_directory_cropland_slope_uses_only_dtm_for_terrain(tmp_path: Path) -> None:
+    source = tmp_path / "slope"
+    source.mkdir()
+    for filename in ("Tile_9_wgs84.tif", "Tile_12_wgs84.tif", "terrain_DTM.tif"):
+        (source / filename).write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "cropland-slope",
+            "messageContent": {
+                "prompt": "提取Tile数据里面的耕地，结合 lidar 坡度分析，按 <15°/15-25°/>25° 三级分类，统计各级面积并出 shp",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = _cropland_directory_planner(tmp_path).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "raster_stage_collection",
+        "model_inference",
+        "categorical_mask_to_vector",
+        "cropland_slope_classify",
+    ]
+    by_id = {asset.id: asset for asset in task.inputs}
+    staged = plan.nodes[0].inputs["rasters"]
+    assert {
+        Path(by_id[value.removeprefix("asset:")].uri).name for value in staged
+    } == {
+        "Tile_9_wgs84.tif",
+        "Tile_12_wgs84.tif",
+    }
+    slope = plan.nodes[-1]
+    assert Path(by_id[slope.inputs["dem"].removeprefix("asset:")].uri).name == "terrain_DTM.tif"
+    assert slope.arguments["slope_thresholds"] == [15, 25]
+    assert not plan.missing_requirements
+
+
+def test_cropland_slope_does_not_treat_ndsm_as_ground_dem(tmp_path: Path) -> None:
+    source = tmp_path / "ndsm-only"
+    source.mkdir()
+    (source / "Tile_9_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (source / "N-DSM-all.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "cropland-slope-no-dem",
+            "messageContent": {
+                "prompt": "提取Tile数据里面的耕地，结合 lidar 坡度分析，按15和25度分类",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = _cropland_directory_planner(tmp_path).plan(task)
+
+    assert all(node.tool != "cropland_slope_classify" for node in plan.nodes)
+    assert any("nDSM/CHM/DSM 不能代表地形坡度" in item for item in plan.missing_requirements)
+
+
+def test_mixed_directory_uses_precomputed_ndvi_inside_cropland(tmp_path: Path) -> None:
+    source = tmp_path / "precomputed-ndvi"
+    source.mkdir()
+    for filename in ("Tile_9_wgs84.tif", "Tile_12_wgs84.tif", "Tile_NDVI.tif"):
+        (source / filename).write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "cropland-ndvi",
+            "messageContent": {
+                "prompt": "提取Tile数据里面的耕地，结合Tile数据NDVI数据开展分析，分析耕地作物长势，统计并出 shp",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = _cropland_directory_planner(tmp_path).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "raster_stage_collection",
+        "model_inference",
+        "categorical_mask_to_vector",
+        "cropland_ndvi_classify",
+    ]
+    by_id = {asset.id: asset for asset in task.inputs}
+    ndvi = plan.nodes[-1]
+    assert Path(by_id[ndvi.inputs["ndvi"].removeprefix("asset:")].uri).name == "Tile_NDVI.tif"
+    assert ndvi.arguments["ndvi_thresholds"] == [0.2, 0.5]
+    assert not plan.missing_requirements
+
+
+def test_optical_directory_calculates_ndvi_before_cropland_classification(tmp_path: Path) -> None:
+    source = tmp_path / "multispectral"
+    source.mkdir()
+    for filename in ("Tile_9_multispectral.tif", "Tile_12_multispectral.tif"):
+        (source / filename).write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "cropland-calculate-ndvi",
+            "messageContent": {
+                "prompt": "提取Tile数据里面的耕地，结合Tile数据NDVI开展分析，统计并出 shp",
+                "inputs": [{"id": "data_input_dir1", "uri": str(source), "kind": "directory"}],
+            },
+        }
+    )
+
+    plan = _cropland_directory_planner(tmp_path).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "model_inference",
+        "categorical_mask_to_vector",
+        "raster_ndvi",
+        "cropland_ndvi_classify",
+    ]
+    assert plan.nodes[2].arguments["auto_detect_bands"] is True
+    assert "cropland_ndvi_calculate" in plan.nodes[0].depends_on
+    assert plan.nodes[3].inputs["ndvi"] == "node:cropland_ndvi_calculate#artifacts"
+    assert not plan.missing_requirements

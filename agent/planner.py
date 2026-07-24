@@ -53,6 +53,7 @@ class Planner:
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
 参数协商遵循“能默认则默认、能自适应则自适应、无法科学推定才询问”：已写入节点且数值有效的行业通用/探索性默认值不得同时放入 missing_requirements，应写入 assumptions 并继续执行。郁闭度默认冠层最低高度2m、分级阈值0.4/0.7；耕地坡度默认15°/25°；乔灌草高度分层默认0.5m/3m；作物长势缺少物候阈值时按本批平均株高33%/67%分位数相对分级。洪水设计水位、土方基准面、船只固定尺寸口径等无法从数据可靠推定的关键业务参数仍需写入 missing_requirements。
+耕地 NDVI 任务应先提取耕地，再使用 cropland_ndvi_classify 将连续值 NDVI 限制到耕地范围并按0.2/0.5分级、统计面积和输出矢量。已有 NDVI 栅格直接使用；否则先用 raster_ndvi 从多光谱影像计算。红光/近红外波段可由工具读取元数据自动识别，只有数据本身无法识别时才向用户询问。地形坡度必须使用 DEM/DTM，不得使用 DSM/nDSM/CHM。
 只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
 建筑物按面积分为大中小时，用户未给 small_max 和 medium_max 可使用 vector_size_classify 的 quantile 模式，按本批建筑面积 33%/67% 分位数自动确定阈值，不要因此写入 missing_requirements。船只等固定行业口径仍需用户提供阈值。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
@@ -978,6 +979,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._normalize_raster_overlap_workflow(task, plan)
         self._normalize_directory_building_height_workflow(task, plan)
+        self._normalize_directory_cropland_workflow(task, plan)
         self._normalize_directory_height_workflow(task, plan)
         self._expand_categorical_model_outputs(task, plan)
         self._preserve_batch_model_artifacts(plan)
@@ -1017,7 +1019,10 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 elif capability not in registered_capabilities:
                     plan.missing_requirements.append(f"尚未注册模型能力：{capability}")
             elif node.tool == "raster_ndvi":
-                if not node.arguments.get("nir_band") or not node.arguments.get("red_band"):
+                if (
+                    not node.arguments.get("auto_detect_bands")
+                    and (not node.arguments.get("nir_band") or not node.arguments.get("red_band"))
+                ):
                     plan.missing_requirements.append("NDVI 节点缺少 nir_band 或 red_band")
             elif node.tool == "vector_reproject" and not node.arguments.get("target_crs"):
                 plan.missing_requirements.append("坐标转换节点缺少 target_crs")
@@ -1125,7 +1130,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             # A folder of ordinary optical tiles must remain a batch directory.
             # Height-only folders are expanded so a separate nDSM/DSM input
             # directory can still be bound automatically.
-            if roles == {"optical"} or not roles.intersection({"lidar_ndsm", "lidar_dsm", "lidar_dtm"}):
+            if roles == {"optical"} or not roles.intersection({"lidar_ndsm", "lidar_dsm", "lidar_dtm", "ndvi"}):
                 continue
             counters: dict[str, int] = {}
             for path, role in classified:
@@ -1154,6 +1159,8 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     @staticmethod
     def _infer_raster_role(path: Path) -> str:
         compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", path.stem.lower())
+        if "ndvi" in compact or "归一化植被指数" in compact:
+            return "ndvi"
         if any(term in compact for term in ("ndsm", "chm", "canopyheight", "归一化高度", "冠层高度")):
             return "lidar_ndsm"
         if any(term in compact for term in ("dtm", "dem", "ground", "terrain", "地面", "地形")):
@@ -1222,6 +1229,209 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             f"{optical_count} 景光学影像",
             [stage_id],
         )
+
+    def _normalize_directory_cropland_workflow(self, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Build deterministic cropland slope/NDVI workflows for platform directories."""
+        prompt = task.prompt.lower()
+        if (
+            task.workflow
+            or not self._has_discovered_directory_assets(task)
+            or not any(term in prompt for term in ("耕地", "农田"))
+        ):
+            return
+        slope_requested = "坡度" in prompt
+        ndvi_requested = "ndvi" in prompt
+        if not slope_requested and not ndvi_requested:
+            return
+        optical_input = self._directory_optical_input(task, "cropland")
+        if optical_input is None:
+            return
+        prefix_nodes, optical_ref, optical_label, model_dependencies = optical_input
+        nodes = [
+            *prefix_nodes,
+            WorkflowNode(
+                id="cropland_model",
+                tool="model_inference",
+                depends_on=model_dependencies,
+                inputs={"input": optical_ref},
+                arguments={"capability": "cultivated_land_segmentation", "accelerator": "auto"},
+                title="光学影像耕地分割",
+            ),
+            WorkflowNode(
+                id="cropland_vector",
+                tool="categorical_mask_to_vector",
+                depends_on=["cropland_model"],
+                inputs={"input": "node:cropland_model"},
+                arguments={
+                    "class_value": 5,
+                    "class_name": "耕地",
+                    "band": 1,
+                    "merge_adjacent": True,
+                    "minimum_pixels": 1,
+                    "format": "gpkg",
+                },
+                title="耕地掩膜矢量化",
+            ),
+        ]
+        missing: list[str] = []
+        assumptions = [
+            f"已自动识别光学输入：{optical_label}，只向耕地模型传入光学影像并排除 DEM/DSM/nDSM/NDVI",
+        ]
+        intents = ["提取耕地"]
+
+        if slope_requested:
+            dem_id = self._asset_by_role(
+                task,
+                ("dtm", "dem", "ground", "terrain", "地面", "地形"),
+                {"raster"},
+            )
+            dem_ref: str | None = f"asset:{dem_id}" if dem_id else None
+            dem_dependencies: list[str] = []
+            if dem_ref is None:
+                pointcloud_id = self._asset_by_role(
+                    task,
+                    ("lidar", "pointcloud", "点云", "激光"),
+                    {"pointcloud"},
+                )
+                if pointcloud_id and "lidar_dem_generation" in set(self.models.capabilities()):
+                    nodes.append(
+                        WorkflowNode(
+                            id="cropland_dem",
+                            tool="model_inference",
+                            inputs={
+                                "input": f"asset:{pointcloud_id}",
+                                "lidar": f"asset:{pointcloud_id}",
+                            },
+                            arguments={"capability": "lidar_dem_generation", **task.parameters},
+                            title="LiDAR 点云生成地面 DEM/DTM",
+                        )
+                    )
+                    dem_ref = "node:cropland_dem"
+                    dem_dependencies = ["cropland_dem"]
+                else:
+                    missing.append(
+                        "耕地坡度分析需要地面 DEM/DTM；nDSM/CHM/DSM 不能代表地形坡度。"
+                        "请上传 DEM/DTM，或提供 LiDAR 点云并注册 lidar_dem_generation"
+                    )
+            if dem_ref is not None:
+                thresholds = task.parameters.get("slope_thresholds") or [15, 25]
+                default_slope_labels = [
+                    f"<{float(thresholds[0]):g}°",
+                    f"{float(thresholds[0]):g}-{float(thresholds[1]):g}°",
+                    f">{float(thresholds[1]):g}°",
+                ]
+                nodes.append(
+                    WorkflowNode(
+                        id="cropland_slope",
+                        tool="cropland_slope_classify",
+                        depends_on=["cropland_vector", *dem_dependencies],
+                        inputs={"cropland": "node:cropland_vector", "dem": dem_ref},
+                        arguments={
+                            "slope_thresholds": thresholds,
+                            "class_labels": task.parameters.get(
+                                "slope_class_labels",
+                                default_slope_labels,
+                            ),
+                            "area_crs": task.parameters.get("area_crs"),
+                            "format": "shp",
+                        },
+                        title="耕地坡度三级分类、面积统计及 Shapefile",
+                    )
+                )
+                intents.extend(["耕地坡度三级分类", "统计各级面积"])
+                if task.parameters.get("slope_thresholds") is None:
+                    assumptions.append("耕地坡度采用通用三级阈值<15°、15–25°、>25°")
+
+        if ndvi_requested:
+            ndvi_rasters = [
+                asset
+                for asset in task.inputs
+                if asset.kind.value == "raster"
+                and "ndvi" in f"{asset.id} {asset.role}".lower()
+            ]
+            ndvi_directories = [
+                asset
+                for asset in task.inputs
+                if asset.kind.value == "directory"
+                and asset.metadata.get("discovered_raster_roles") == ["ndvi"]
+            ]
+            ndvi_assets = ndvi_rasters or ndvi_directories
+            ndvi_dependencies: list[str] = []
+            if ndvi_assets:
+                ndvi_input: Any = (
+                    f"asset:{ndvi_assets[0].id}"
+                    if len(ndvi_assets) == 1
+                    else [f"asset:{asset.id}" for asset in ndvi_assets]
+                )
+                assumptions.append(
+                    f"已自动识别 {len(ndvi_assets)} 景预计算 NDVI 栅格，优先于重新计算"
+                )
+            else:
+                ndvi_arguments = {
+                    "low_threshold": float(task.parameters.get("ndvi_low_threshold", 0.2)),
+                    "high_threshold": float(task.parameters.get("ndvi_high_threshold", 0.5)),
+                    "auto_detect_bands": True,
+                }
+                if task.parameters.get("nir_band") is not None:
+                    ndvi_arguments["nir_band"] = int(task.parameters["nir_band"])
+                if task.parameters.get("red_band") is not None:
+                    ndvi_arguments["red_band"] = int(task.parameters["red_band"])
+                nodes.append(
+                    WorkflowNode(
+                        id="cropland_ndvi_calculate",
+                        tool="raster_ndvi",
+                        depends_on=model_dependencies,
+                        inputs={"input": optical_ref},
+                        arguments=ndvi_arguments,
+                        title="多景 Tile 计算 NDVI",
+                    )
+                )
+                ndvi_input = "node:cropland_ndvi_calculate#artifacts"
+                ndvi_dependencies = ["cropland_ndvi_calculate"]
+                crop_model = next(node for node in nodes if node.id == "cropland_model")
+                crop_model.depends_on = list(
+                    dict.fromkeys([*crop_model.depends_on, "cropland_ndvi_calculate"])
+                )
+                assumptions.append(
+                    "未发现预计算 NDVI，先从 Tile 多光谱影像计算；优先从波段元数据自动识别红光和近红外"
+                )
+            nodes.append(
+                WorkflowNode(
+                    id="cropland_ndvi_growth",
+                    tool="cropland_ndvi_classify",
+                    depends_on=["cropland_vector", *ndvi_dependencies],
+                    inputs={"cropland": "node:cropland_vector", "ndvi": ndvi_input},
+                    arguments={
+                        "ndvi_thresholds": [
+                            float(task.parameters.get("ndvi_low_threshold", 0.2)),
+                            float(task.parameters.get("ndvi_high_threshold", 0.5)),
+                        ],
+                        "class_labels": task.parameters.get(
+                            "ndvi_class_labels",
+                            ["裸土/病害", "长势一般", "长势良好"],
+                        ),
+                        "ndvi_scale": task.parameters.get("ndvi_scale"),
+                        "ndvi_offset": task.parameters.get("ndvi_offset"),
+                        "auto_ndvi_scale": task.parameters.get("auto_ndvi_scale", True),
+                        "area_crs": task.parameters.get("area_crs"),
+                        "all_touched": task.parameters.get("all_touched", True),
+                        "format": "shp",
+                    },
+                    title="耕地范围 NDVI 长势三级分类、面积统计及 Shapefile",
+                )
+            )
+            intents.extend(["耕地 NDVI 作物长势分析", "统计长势分级面积"])
+            assumptions.append(
+                "NDVI 长势采用通用阈值：<0.2 裸土/病害、0.2–0.5 长势一般、>0.5 长势良好"
+            )
+
+        plan.name = "耕地提取与坡度/NDVI分析"
+        plan.summary = "自动识别多景 Tile、地面高程和 NDVI 数据，提取耕地后完成所请求的分级、面积统计和 Shapefile 输出。"
+        plan.intents = list(dict.fromkeys(intents))
+        plan.nodes = nodes
+        plan.missing_requirements = missing
+        plan.assumptions = list(dict.fromkeys(assumptions))
+        plan.tool_requests = []
 
     @classmethod
     def _normalize_directory_building_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
@@ -1696,7 +1906,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
     @classmethod
     def _normalize_single_artifact_inputs(cls, plan: WorkflowPlan) -> None:
         """Only batch-aware tools may receive a list from the artifacts selector."""
-        batch_aware_tools = {"categorical_mask_to_vector"}
+        batch_aware_tools = {"categorical_mask_to_vector", "cropland_ndvi_classify"}
 
         def rewrite(value: Any) -> Any:
             if isinstance(value, dict):
