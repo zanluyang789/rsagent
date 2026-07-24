@@ -393,7 +393,7 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
     from rasterio.features import geometry_mask
     from rasterio.vrt import WarpedVRT
     from rasterio.windows import Window, from_bounds
-    from shapely.geometry import mapping
+    from shapely.geometry import box, mapping
 
     polygon_value = inputs.get("polygons") or inputs.get("input")
     surface_value = inputs.get("surface") or inputs.get("height_raster") or inputs.get("lidar")
@@ -449,7 +449,6 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
                 raw_max = float(preview_values.max())
 
         filename_hint = surface_path.stem.lower().replace("-", "").replace("_", "")
-        forestry_task = any(term in context.task.prompt.lower() for term in ("林地", "森林", "树高", "郁闭度"))
         is_uint8 = str(surface.dtypes[0]).lower() in {"uint8", "ubyte"}
         uncalibrated = (
             explicit_scale is None
@@ -463,7 +462,6 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
             and input_is_height
             and is_uint8
             and uncalibrated
-            and forestry_task
             and any(term in filename_hint for term in ("ndsm", "chm"))
             and raw_max is not None
             and raw_max >= 100
@@ -479,7 +477,7 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
             )
             conversion_basis = (
                 f"{surface_path.name} 为 nDSM/CHM，数据类型 uint8、原始值范围 {range_text}，"
-                "且未声明 Scale/Offset/Unit；直接按米会产生不合理林地高度，"
+                "且未声明 Scale/Offset/Unit；直接按米会产生明显异常的目标高度，"
                 "因此按常见分米编码自动换算：高度(m)=DN×0.1，例如 220→22.0m"
             )
             warnings.append(f"自动高度单位换算：{conversion_basis}")
@@ -534,20 +532,45 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
                 )
             )
         full_window = Window(0, 0, surface.width, surface.height)
+        raster_extent = box(*surface.bounds)
+        all_touched = bool(arguments.get("all_touched", True))
         for position, geometry in enumerate(local.geometry):
             if geometry is None or geometry.is_empty:
                 values.append(float("nan"))
                 sample_counts.append(0)
+                warnings.append(f"第 {position + 1} 个图斑几何为空，未计算高度")
+                continue
+            sampling_geometry = geometry.intersection(raster_extent)
+            if sampling_geometry.is_empty or sampling_geometry.area <= 0:
+                values.append(float("nan"))
+                sample_counts.append(0)
+                warnings.append(f"第 {position + 1} 个图斑超出高度栅格范围")
                 continue
             try:
-                window = from_bounds(*geometry.bounds, transform=surface.transform).round_offsets().round_lengths().intersection(full_window)
+                raw_window = from_bounds(*sampling_geometry.bounds, transform=surface.transform)
+                column_start = math.floor(raw_window.col_off)
+                row_start = math.floor(raw_window.row_off)
+                column_stop = math.ceil(raw_window.col_off + raw_window.width)
+                row_stop = math.ceil(raw_window.row_off + raw_window.height)
+                window = Window(
+                    column_start,
+                    row_start,
+                    max(column_stop - column_start, 1),
+                    max(row_stop - row_start, 1),
+                ).intersection(full_window)
             except Exception:
                 values.append(float("nan"))
                 sample_counts.append(0)
                 warnings.append(f"第 {position + 1} 个图斑超出高度栅格范围")
                 continue
             surface_data = surface.read(1, window=window, masked=True).astype("float64")
-            inside = geometry_mask([mapping(geometry)], out_shape=surface_data.shape, transform=surface.window_transform(window), invert=True)
+            inside = geometry_mask(
+                [mapping(sampling_geometry)],
+                out_shape=surface_data.shape,
+                transform=surface.window_transform(window),
+                invert=True,
+                all_touched=all_touched,
+            )
             valid = inside & (~np.ma.getmaskarray(surface_data)) & np.isfinite(surface_data.data)
             height = surface_data.data * height_scale + height_offset
             if ground is not None:
@@ -596,6 +619,7 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
             "raw_min": raw_min,
             "raw_max": raw_max,
             "conversion_basis": conversion_basis,
+            "all_touched": all_touched,
         },
         warnings=warnings,
     )

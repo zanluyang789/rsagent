@@ -18,9 +18,10 @@
   `.aux.xml` 和 `.ovr` 辅助文件不会被当作输入影像。
 - 混合目录内有多景光学影像时，会建立只包含这些光学影像的轻量输入目录并全部送入解译模型，
   不会只处理第一景，也不会把 nDSM 误送入七分类模型；光学影像单独位于一个文件夹时则直接批量使用该目录。
-- 林业 `N-DSM/CHM` 若为无 Scale/Offset/Unit 的 `uint8` 0–255 编码，会按分米自动换算为米
+- 建筑、林地等 `N-DSM/CHM` 高度统计若遇到无 Scale/Offset/Unit 的 `uint8` 0–255 编码，会按分米自动换算为米
   （`高度(m)=DN×0.1`，例如 `220→22.0m`），并把推断条件和换算依据写入报告；可用
   `height_scale`、`height_offset` 显式覆盖。
+- 高度分区统计会先裁到高度栅格范围，并默认使用 `all_touched` 覆盖小图斑，减少小建筑和边缘图斑漏算。
 - 面积计算默认使用 `ESRI:102025`（Asia North Albers Equal Area Conic），也可通过 `area_crs` 覆盖。
 - 解译成果统计、面积占比、船只尺寸分类、建筑体量、屋顶光伏潜力等领域工具。
 - 每次成功任务输出 `report.json`、`report.md`、空间成果和错误/模型日志。
@@ -85,7 +86,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.13-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -121,7 +122,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.13-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -129,7 +130,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.13-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

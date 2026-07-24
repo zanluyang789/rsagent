@@ -291,10 +291,10 @@ def test_chm_vegetation_slope_and_floor_tools_execute(tmp_path: Path) -> None:
     assert result.metrics["n5"]["class_counts"] == {"高层": 1, "多层": 1}
 
 
-def test_uint8_forest_ndsm_is_automatically_converted_from_decimeters(tmp_path: Path) -> None:
-    forest = tmp_path / "forest.gpkg"
+def test_uint8_building_ndsm_is_automatically_converted_from_decimeters(tmp_path: Path) -> None:
+    buildings = tmp_path / "buildings.gpkg"
     gpd.GeoDataFrame({"id": [1]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:3857").to_file(
-        forest,
+        buildings,
         driver="GPKG",
     )
     ndsm = tmp_path / "N-DSM-all.tif"
@@ -315,11 +315,11 @@ def test_uint8_forest_ndsm_is_automatically_converted_from_decimeters(tmp_path: 
     agent = AnalysisAgent(_settings(tmp_path))
     result = agent.handle(
         {
-            "taskId": "uint8-forest-ndsm",
+            "taskId": "uint8-building-ndsm",
             "messageContent": {
-                "prompt": "结合 N-DSM 统计林地最高高度",
+                "prompt": "结合 N-DSM 统计建筑最高高度",
                 "inputs": [
-                    {"id": "forest", "uri": str(forest), "kind": "vector"},
+                    {"id": "buildings", "uri": str(buildings), "kind": "vector"},
                     {"id": "ndsm", "uri": str(ndsm), "role": "lidar_ndsm", "kind": "raster"},
                 ],
                 "workflow": {
@@ -328,7 +328,7 @@ def test_uint8_forest_ndsm_is_automatically_converted_from_decimeters(tmp_path: 
                         {
                             "id": "height",
                             "tool": "vector_surface_height_stats",
-                            "inputs": {"polygons": "asset:forest", "surface": "asset:ndsm"},
+                            "inputs": {"polygons": "asset:buildings", "surface": "asset:ndsm"},
                             "arguments": {"statistic": "max", "input_is_height": True},
                         }
                     ],
