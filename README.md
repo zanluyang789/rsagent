@@ -25,6 +25,10 @@
 - 建筑楼层反演未提供业务口径时采用可执行的探索性默认值：平均层高3m、低层≤3层、
   多层≤9层、高层>9层；默认值写入报告但不再触发 `needs_input`。混合目录中的批量建筑模型
   只接收已识别的光学影像，自动排除 nDSM/DSM/DTM。
+- 参数缺失采用分层协商策略：郁闭度默认使用2m冠层最低高度和0.4/0.7分级阈值，耕地坡度默认
+  使用15°/25°，乔灌草默认使用0.5m/3m；作物株高长势和建筑面积大中小在没有业务阈值时
+  按本批数据33%/67%分位数自适应分级。默认值和换算依据会写入报告但不阻断执行；洪水设计
+  水位、土方基准面、船只固定尺寸口径等无法从数据可靠推定的关键参数仍会返回 `needs_input`。
 - 多景光学影像汇集优先使用符号链接或硬链接；平台禁止链接或输入、输出处于不同挂载点时，
   自动复制选中的光学影像和附属文件继续执行，并在报告中记录额外磁盘占用提示。
 - 楼层反演会保留 nDSM 无有效高度的建筑并标记 `floors=0`、`floor_cls=无有效高度`；
@@ -97,7 +101,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.19-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -133,7 +137,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.19-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -141,7 +145,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.19-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.20-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。
@@ -199,7 +203,7 @@ docker build --pull=false -f Dockerfile.site-job \
 }
 ```
 
-结果消息的 `messageContent.status` 为 `completed`、`failed` 或 `needs_input`。其中包含完整工作流、指标、告警和成果 URI。`needs_input` 用于缺少波段、投影分带、停车容量、船长阈值、土方基准面、太阳辐照等情况，不会用猜测值继续计算。
+结果消息的 `messageContent.status` 为 `completed`、`failed` 或 `needs_input`。其中包含完整工作流、指标、告警和成果 URI。可解释的通用阈值会采用默认值或本批数据分位数并写入假设；`needs_input` 只用于缺少必要数据、停车容量、船长固定口径、土方基准面、设计洪水位、太阳辐照等无法可靠推定的条件。
 
 ## 接入你的解译模型
 
@@ -358,7 +362,7 @@ HTTP 服务应返回与下面一致的结构：
 
 本版本新增五条可确定执行的组合工作流，消息样例见 `examples/five_workflows.json`：
 
-1. 建筑物提取后按实际占地面积分为大、中、小三类，写入 `size_cls` 和 `area_m2` 字段，输出 Shapefile、完整 Shapefile ZIP 包及分组统计。业务方必须通过 `building_size_thresholds: [小型上限, 中型上限]` 指定平方米阈值；未给阈值时返回 `needs_input`，不擅自猜测。
+1. 建筑物提取后按实际占地面积分为大、中、小三类，写入 `size_cls` 和 `area_m2` 字段，输出 Shapefile、完整 Shapefile ZIP 包及分组统计。业务方可通过 `building_size_thresholds: [小型上限, 中型上限]` 指定平方米阈值；未给阈值时按本批建筑面积33%/67%分位数自适应分类，并在报告中记录实际阈值。
 2. 将影像文件夹内的 GeoTIFF/IMG/VRT/JP2 逐一套 ROI 裁剪，再把裁剪目录交给建筑解译模型。ROI 可作为 `role: roi` 资产显式上传；省略时目录内必须恰好有一个 shp/gpkg/geojson。
 3. 以光学影像像元网格为基准，计算光学、SAR、LiDAR 的共同空间交集，生成严格对应的 1024×1024 切片、GeoPackage 空间索引和 JSON 入库清单。LiDAR DSM/DEM GeoTIFF 可直接处理；LAS/LAZ 会优先调度 capability 为 `multimodal_overlap_tiling` 的 PDAL `docker_job`，Agent 镜像本身无需增加依赖。
 4. 建筑提取后优先调度 capability 为 `building_density_render` 的外部工具箱；未注册时使用内置高斯核密度渲染，输出密度数值和 RGBA GeoTIFF。
@@ -393,13 +397,15 @@ docker compose -f docker-compose.yml -f docker-compose.code.yml \
 
 内置工具只负责可确定计算：DSM-DTM、栅格骨架、坡度、分区统计、阈值分类、空间叠加和字段计算。林地/水体/耕地解译、LAI、生物量、点云 CHM/DEM 和水动力模型通过 `models.json` capability 调度。相关注册模板见 `config/models.example.json`。
 
-以下输入缺失时返回 `needs_input`：
+以下输入缺失时仍返回 `needs_input`：
 
 - 水质指标高值/低值哪个更差，以及反演校准模型；
 - DSM 对应的 DTM，或明确输入是 nDSM/CHM；
-- 郁闭度、作物长势、乔灌草分级阈值；
 - 生物量字段、单位、区域标定和碳转换系数；
-- 50 年一遇设计洪水位或水文/水动力模型；
-- 平均层高和高层/多层/低层的层数阈值。
+- 50 年一遇设计洪水位或水文/水动力模型。
+
+郁闭度、耕地坡度、乔灌草和楼层采用可执行的探索性默认值；作物长势采用本批分位数相对分级。
+如果任务参数提供了业务阈值，则始终优先使用业务值。所有默认值和自适应阈值都会写入报告，正式
+成果仍应结合当地树种、作物物候和业务标准复核。
 
 河道中心线采用栅格骨架近似，复杂分汊、急弯和窄河段应人工复核。给定水位的 DEM 连通淹没是静态筛查方法，不替代正式二维水动力模拟。

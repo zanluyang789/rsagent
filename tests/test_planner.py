@@ -494,3 +494,103 @@ def test_valid_floor_defaults_are_not_blocking_requirements() -> None:
 
     assert not plan.missing_requirements
     assert any("不再阻断任务" in item for item in plan.assumptions)
+
+
+def test_mixed_directory_forest_closure_plan_uses_defaults_without_blocking(tmp_path: Path) -> None:
+    (tmp_path / "Tile_12_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (tmp_path / "Tile_9_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (tmp_path / "N-DSM-all.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "forest-closure-directory",
+            "messageContent": {
+                "prompt": "提取林地，结合 lidar 生成 CHM，统计平均树高、最高树高，郁闭度分级出图",
+                "inputs": [{"id": "data_input_dir1", "uri": str(tmp_path), "kind": "directory"}],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [
+            ModelSpec(
+                id="all-class",
+                title="七分类",
+                capabilities=["forest_segmentation"],
+                output_kind="raster",
+            )
+        ]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "raster_stage_collection",
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vegetation_zonal_metrics",
+    ]
+    by_id = {asset.id: asset for asset in task.inputs}
+    staged = plan.nodes[0].inputs["rasters"]
+    assert {
+        Path(by_id[value.removeprefix("asset:")].uri).name for value in staged
+    } == {
+        "Tile_12_wgs84.tif",
+        "Tile_9_wgs84.tif",
+    }
+    structure = plan.nodes[-1]
+    assert structure.inputs["height"].startswith("asset:data_input_dir1_lidar_ndsm")
+    assert structure.arguments["cover_height_threshold"] == 2.0
+    assert structure.arguments["class_thresholds"] == [0.4, 0.7]
+    assert structure.arguments["auto_height_scale"] is True
+    assert not plan.missing_requirements
+    assert any("0.4/0.7" in item for item in plan.assumptions)
+
+
+def test_valid_canopy_defaults_are_not_blocking_requirements() -> None:
+    task = TaskRequest(prompt="林地郁闭度分级出图")
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "closure-defaults",
+            "nodes": [
+                {
+                    "id": "closure",
+                    "tool": "vegetation_zonal_metrics",
+                    "inputs": {
+                        "polygons": "asset:forest",
+                        "height": "asset:chm",
+                    },
+                    "arguments": {
+                        "cover_height_threshold": 2.0,
+                        "classification_metric": "closure",
+                        "class_thresholds": [0.4, 0.7],
+                        "class_labels": ["低", "中", "高"],
+                    },
+                }
+            ],
+            "missing_requirements": [
+                "郁闭度分级所需的 cover_height_threshold（2米）和 "
+                "class_thresholds（0.4, 0.7）为默认值，用户未指定，需确认是否适用本地树种和物候期。"
+            ],
+        }
+    )
+
+    Planner._accept_executable_default_parameters(task, plan)
+
+    assert not plan.missing_requirements
+    assert any("探索性口径" in item for item in plan.assumptions)
+
+
+def test_critical_flood_level_is_not_removed_by_default_policy() -> None:
+    task = TaskRequest(prompt="计算50年一遇淹没范围")
+    requirement = "DEM不能独立推出50年一遇水位，请提供 flood_level_m"
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "flood",
+            "nodes": [],
+            "missing_requirements": [requirement],
+        }
+    )
+
+    Planner._accept_executable_default_parameters(task, plan)
+
+    assert plan.missing_requirements == [requirement]

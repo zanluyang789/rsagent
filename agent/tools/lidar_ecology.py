@@ -69,7 +69,11 @@ def raster_surface_difference(context: ToolContext, inputs: dict[str, Any], argu
     )
 
 
-def _zonal_height_values(polygons: Any, raster_path: Path, minimum_height: float = 0.0) -> tuple[list[Any], Any]:
+def _zonal_height_values(
+    polygons: Any,
+    raster_path: Path,
+    arguments: dict[str, Any],
+) -> tuple[list[Any], Any, dict[str, Any], list[str]]:
     import numpy as np
     import rasterio
     from rasterio.features import geometry_mask
@@ -77,11 +81,77 @@ def _zonal_height_values(polygons: Any, raster_path: Path, minimum_height: float
     from shapely.geometry import mapping
 
     results: list[Any] = []
+    warnings: list[str] = []
     with rasterio.open(raster_path) as src:
         if src.crs is None:
             raise NeedsInputError("CHM/高度栅格缺少坐标系")
+        metadata_scale = float(src.scales[0]) if src.scales and src.scales[0] is not None else 1.0
+        metadata_offset = float(src.offsets[0]) if src.offsets and src.offsets[0] is not None else 0.0
+        explicit_scale = arguments.get("height_scale")
+        explicit_offset = arguments.get("height_offset")
+        height_scale = float(explicit_scale) if explicit_scale is not None else metadata_scale
+        height_offset = float(explicit_offset) if explicit_offset is not None else metadata_offset
+        height_unit = str(arguments.get("height_unit") or (src.units[0] if src.units else "") or "").strip()
+        scale_source = "explicit_parameter" if explicit_scale is not None else (
+            "raster_metadata" if metadata_scale != 1.0 or metadata_offset != 0.0 else "identity"
+        )
+        tags = src.tags(1)
+
+        def tag_float(name: str) -> float | None:
+            try:
+                return float(tags[name]) if tags.get(name) is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        raw_min = tag_float("STATISTICS_MINIMUM")
+        raw_max = tag_float("STATISTICS_MAXIMUM")
+        if raw_min is None or raw_max is None:
+            preview = src.read(
+                1,
+                out_shape=(min(src.height, 512), min(src.width, 512)),
+                masked=True,
+            )
+            preview_values = preview.compressed()
+            if preview_values.size:
+                raw_min = float(preview_values.min())
+                raw_max = float(preview_values.max())
+        filename_hint = raster_path.stem.lower().replace("-", "").replace("_", "")
+        auto_decimeter = (
+            bool(arguments.get("auto_height_scale", True))
+            and bool(arguments.get("input_is_height", True))
+            and str(src.dtypes[0]).lower() in {"uint8", "ubyte"}
+            and explicit_scale is None
+            and explicit_offset is None
+            and metadata_scale == 1.0
+            and metadata_offset == 0.0
+            and not height_unit
+            and any(term in filename_hint for term in ("ndsm", "chm"))
+            and raw_max is not None
+            and raw_max >= 100
+        )
+        conversion_basis: str | None = None
+        if auto_decimeter:
+            height_scale = 0.1
+            height_offset = 0.0
+            height_unit = "m"
+            scale_source = "inferred_uint8_decimeter"
+            range_text = f"{raw_min:g}–{raw_max:g}" if raw_min is not None else f"0–{raw_max:g}"
+            conversion_basis = (
+                f"{raster_path.name} 为无 Scale/Offset/Unit 的 uint8 nDSM/CHM，原始范围 {range_text}；"
+                "按常见分米编码换算：高度(m)=DN×0.1，例如220→22.0m"
+            )
+            warnings.append(f"自动高度单位换算：{conversion_basis}")
+        elif explicit_scale is not None or explicit_offset is not None:
+            conversion_basis = f"按任务参数换算：高度(m)=DN×{height_scale:g}{height_offset:+g}"
+            warnings.append(conversion_basis)
+        elif metadata_scale != 1.0 or metadata_offset != 0.0:
+            conversion_basis = f"按栅格元数据换算：高度=DN×{height_scale:g}{height_offset:+g}"
+            warnings.append(conversion_basis)
+
         local = polygons.to_crs(src.crs)
         full = Window(0, 0, src.width, src.height)
+        minimum_height = float(arguments.get("minimum_height", 0.0))
+        all_touched = bool(arguments.get("all_touched", True))
         for geometry in local.geometry:
             if geometry is None or geometry.is_empty:
                 results.append(np.array([], dtype=float))
@@ -92,10 +162,33 @@ def _zonal_height_values(polygons: Any, raster_path: Path, minimum_height: float
                 results.append(np.array([], dtype=float))
                 continue
             data = src.read(1, window=window, masked=True).astype("float64")
-            inside = geometry_mask([mapping(geometry)], out_shape=data.shape, transform=src.window_transform(window), invert=True)
-            valid = inside & (~np.ma.getmaskarray(data)) & np.isfinite(data.data) & (data.data >= minimum_height)
-            results.append(data.data[valid])
-        return results, src.crs
+            inside = geometry_mask(
+                [mapping(geometry)],
+                out_shape=data.shape,
+                transform=src.window_transform(window),
+                invert=True,
+                all_touched=all_touched,
+            )
+            height = data.data * height_scale + height_offset
+            valid = (
+                inside
+                & (~np.ma.getmaskarray(data))
+                & np.isfinite(data.data)
+                & np.isfinite(height)
+                & (height >= minimum_height)
+            )
+            results.append(height[valid])
+        calibration = {
+            "height_scale": height_scale,
+            "height_offset": height_offset,
+            "height_unit": height_unit or "m_assumed",
+            "height_scale_source": scale_source,
+            "raw_min": raw_min,
+            "raw_max": raw_max,
+            "conversion_basis": conversion_basis,
+            "all_touched": all_touched,
+        }
+        return results, src.crs, calibration, warnings
 
 
 def vegetation_zonal_metrics(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
@@ -108,7 +201,11 @@ def vegetation_zonal_metrics(context: ToolContext, inputs: dict[str, Any], argum
     if polygons.empty:
         raise NeedsInputError("植被结构统计目标矢量为空")
     cover_height = float(arguments.get("cover_height_threshold", 2.0))
-    values, _ = _zonal_height_values(polygons, Path(_uri(height_value)), float(arguments.get("minimum_height", 0.0)))
+    values, _, calibration, warnings = _zonal_height_values(
+        polygons,
+        Path(_uri(height_value)),
+        arguments,
+    )
     mean_height = [float(item.mean()) if item.size else float("nan") for item in values]
     max_height = [float(item.max()) if item.size else float("nan") for item in values]
     closure = [float((item >= cover_height).sum() / item.size) if item.size else float("nan") for item in values]
@@ -119,18 +216,46 @@ def vegetation_zonal_metrics(context: ToolContext, inputs: dict[str, Any], argum
     result["sample_n"] = [int(item.size) for item in values]
     classification_metric = str(arguments.get("classification_metric", "closure"))
     thresholds = arguments.get("class_thresholds")
+    classification_method = str(arguments.get("classification_method", "fixed")).lower()
     labels = arguments.get("class_labels") or ["低", "中", "高"]
     class_field = str(arguments.get("class_field", "struct_cls"))[:10]
     class_counts: dict[str, int] = {}
     area_by_class: dict[str, float] = {}
+    metric_values = closure if classification_metric == "closure" else mean_height
+    if thresholds is None and classification_method in {"auto", "adaptive", "quantile"}:
+        quantiles = arguments.get("quantiles") or [1 / 3, 2 / 3]
+        valid_metric = [value for value in metric_values if math.isfinite(value)]
+        if len(quantiles) != 2 or not 0 < float(quantiles[0]) < float(quantiles[1]) < 1:
+            raise ValueError("quantiles 必须是两个0到1之间的升序分位数")
+        if valid_metric:
+            thresholds = [
+                float(np.quantile(valid_metric, float(quantiles[0]))),
+                float(np.quantile(valid_metric, float(quantiles[1]))),
+            ]
+            warnings.append(
+                f"未提供固定分级阈值，按本批数据 {float(quantiles[0]):.2%}/"
+                f"{float(quantiles[1]):.2%} 分位数自适应分级：{thresholds[0]:g}/{thresholds[1]:g}"
+            )
     if thresholds is not None:
         if len(thresholds) != 2 or len(labels) != 3:
             raise ValueError("class_thresholds 必须有两个升序阈值，class_labels 必须有三个类别")
         low, high = float(thresholds[0]), float(thresholds[1])
-        if low >= high:
+        if low > high:
             raise ValueError("class_thresholds must be increasing")
-        metric_values = closure if classification_metric == "closure" else mean_height
-        classes = [labels[0] if value < low else labels[1] if value < high else labels[2] for value in metric_values]
+        if low == high:
+            warnings.append("分位数阈值相同，有限样本统一归入中等级；建议结合更多样本复核")
+        classes = [
+            "无有效值"
+            if not math.isfinite(value)
+            else labels[1]
+            if low == high
+            else labels[0]
+            if value < low
+            else labels[1]
+            if value < high
+            else labels[2]
+            for value in metric_values
+        ]
         result[class_field] = classes
         class_counts = {str(key): int(value) for key, value in result[class_field].value_counts().to_dict().items()}
         areas, _, _ = _area_values(result, arguments.get("area_crs"))
@@ -155,7 +280,13 @@ def vegetation_zonal_metrics(context: ToolContext, inputs: dict[str, Any], argum
             "overall_mean_closure": float(np.nanmean(closure)),
             "class_counts": class_counts,
             "area_by_class_m2": area_by_class,
+            "classification_metric": classification_metric,
+            "classification_method": classification_method,
+            "class_thresholds": [float(thresholds[0]), float(thresholds[1])] if thresholds is not None else None,
+            "cover_height_threshold_m": cover_height,
+            **calibration,
         },
+        warnings=warnings,
     )
 
 

@@ -52,6 +52,7 @@ class Planner:
 输出严格 JSON，不要 Markdown。引用上传数据使用 asset:<资产id>，引用节点首个成果使用 node:<节点id>，引用节点指标使用 node:<节点id>#metrics。
 不得虚构数据、波段、投影、模型、阈值或统计结果；缺少科学有效性条件时写入 missing_requirements。
 missing_requirements 只填写无法从已上传数据或工具运行中确定、且会阻止正确执行的外部数据/业务参数。输入资产已有 crs 时不得再次要求用户确认 CRS；不得自行猜测 working_crs，未由用户指定时省略该参数，让 GIS 工具自动选择局部米制投影。
+参数协商遵循“能默认则默认、能自适应则自适应、无法科学推定才询问”：已写入节点且数值有效的行业通用/探索性默认值不得同时放入 missing_requirements，应写入 assumptions 并继续执行。郁闭度默认冠层最低高度2m、分级阈值0.4/0.7；耕地坡度默认15°/25°；乔灌草高度分层默认0.5m/3m；作物长势缺少物候阈值时按本批平均株高33%/67%分位数相对分级。洪水设计水位、土方基准面、船只固定尺寸口径等无法从数据可靠推定的关键业务参数仍需写入 missing_requirements。
 只有用户明确要求矢量优化、轮廓优化、道格拉斯-普克或加强平滑时，才可使用 vector_optimization/building_vector_optimization；不得仅因该能力已注册就自行增加优化节点。明确要求时应使用 model_inference 调用外部工具箱，不使用内置 vector_smooth 代替。
 建筑物按面积分为大中小时，用户未给 small_max 和 medium_max 可使用 vector_size_classify 的 quantile 模式，按本批建筑面积 33%/67% 分位数自动确定阈值，不要因此写入 missing_requirements。船只等固定行业口径仍需用户提供阈值。
 多个意图要按数据依赖串联，可独立的意图并行。最终报告由系统自动生成，不添加报告节点。
@@ -692,12 +693,8 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             intents.append("forest_lidar_max_height")
 
         if forest_node and any(word in prompt for word in ("郁闭度", "平均树高", "最高树高", "chm")):
-            canopy_threshold = task.parameters.get("canopy_height_threshold")
-            closure_thresholds = task.parameters.get("canopy_closure_thresholds")
-            if "郁闭度" in prompt and canopy_threshold is None:
-                missing.append("郁闭度估算需要 canopy_height_threshold（计入冠层的最低高度，米）")
-            if "郁闭度" in prompt and "分级" in prompt and closure_thresholds is None:
-                missing.append("郁闭度分级需要 canopy_closure_thresholds=[低等级上限, 中等级上限]")
+            canopy_threshold = task.parameters.get("canopy_height_threshold", 2.0)
+            closure_thresholds = task.parameters.get("canopy_closure_thresholds", [0.4, 0.7])
             chm_ref = prepare_chm()
             if chm_ref and canopy_threshold is not None:
                 arguments = {
@@ -716,6 +713,10 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "林地平均/最高树高与郁闭度分级",
                 )
                 intents.append("forest_canopy_structure")
+                if task.parameters.get("canopy_height_threshold") is None:
+                    assumptions.append("郁闭度采用探索性默认冠层最低高度2m")
+                if task.parameters.get("canopy_closure_thresholds") is None:
+                    assumptions.append("郁闭度采用探索性默认分级阈值0.4/0.7（低/中/高），需结合本地树种和物候期复核")
 
         biomass_node = capability_nodes.get("biomass_estimation")
         if biomass_node:
@@ -744,9 +745,11 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             add("summarize_inference", {"input": f"node:{lai_node}"}, task.parameters, "叶面积指数 LAI 反演统计")
 
         if all(word in prompt for word in ("乔木", "灌木", "草地")):
-            thresholds = task.parameters.get("vegetation_height_thresholds") or task.parameters.get("height_thresholds")
-            if thresholds is None:
-                missing.append("乔木/灌木/草地高度分层需要 vegetation_height_thresholds=[草地上限, 灌木上限]（米）")
+            thresholds = (
+                task.parameters.get("vegetation_height_thresholds")
+                or task.parameters.get("height_thresholds")
+                or [0.5, 3.0]
+            )
             chm_ref = prepare_chm()
             if thresholds is not None and chm_ref:
                 add(
@@ -760,6 +763,8 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "基于 LiDAR 高度的乔木/灌木/草地分层",
                 )
                 intents.append("vegetation_height_strata")
+                if not task.parameters.get("vegetation_height_thresholds") and not task.parameters.get("height_thresholds"):
+                    assumptions.append("乔灌草高度分层采用探索性默认阈值0.5m/3m，需结合区域植被类型复核")
 
         # 林地、水体使用通用矢量优化 capability；未注册时回退到内置修复和平滑。
         if vector_optimization_requested:
@@ -814,11 +819,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     missing.append("耕地占比需要明确统计范围 AOI，或在参数中提供总面积")
 
         if cultivated_node and "坡度" in prompt:
-            slope_thresholds = task.parameters.get("slope_thresholds")
-            if slope_thresholds is None and "15" in prompt and "25" in prompt:
-                slope_thresholds = [15, 25]
-            if slope_thresholds is None:
-                missing.append("陡坡耕地识别需要 slope_thresholds=[一级上限角度, 二级上限角度]；例如 [15, 25]")
+            slope_thresholds = task.parameters.get("slope_thresholds") or [15, 25]
             dem_ref = prepare_dem()
             if slope_thresholds is not None and dem_ref:
                 add(
@@ -833,13 +834,13 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "耕地坡度三级分类、面积统计及 Shapefile",
                 )
                 intents.append("cropland_slope_classification")
+                if task.parameters.get("slope_thresholds") is None:
+                    assumptions.append("耕地坡度采用通用三级阈值<15°、15–25°、>25°")
 
         if cultivated_node and "lidar" in prompt and any(word in prompt for word in ("株高", "长势")):
             growth_thresholds = task.parameters.get("crop_growth_thresholds")
-            if "长势" in prompt and growth_thresholds is None:
-                missing.append("基于株高的作物长势分级需要 crop_growth_thresholds=[差/一般阈值, 一般/良好阈值]，并说明作物类型和物候期")
             chm_ref = prepare_chm()
-            if chm_ref and ("长势" not in prompt or growth_thresholds is not None):
+            if chm_ref:
                 arguments = {
                     "cover_height_threshold": task.parameters.get("crop_min_height", 0.05),
                     "classification_metric": "mean_height",
@@ -849,6 +850,11 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     arguments["class_thresholds"] = growth_thresholds
                     arguments["class_labels"] = task.parameters.get("crop_growth_labels", ["长势较差", "长势一般", "长势良好"])
                     arguments["class_field"] = "growth_cls"
+                elif "长势" in prompt:
+                    arguments["classification_method"] = "quantile"
+                    arguments["quantiles"] = [1 / 3, 2 / 3]
+                    arguments["class_labels"] = task.parameters.get("crop_growth_labels", ["长势较差", "长势一般", "长势良好"])
+                    arguments["class_field"] = "growth_cls"
                 add(
                     "vegetation_zonal_metrics",
                     {"polygons": f"node:{cultivated_node}", "height": chm_ref},
@@ -856,6 +862,8 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "农田作物株高与长势分级",
                 )
                 intents.append("crop_height_growth")
+                if "长势" in prompt and growth_thresholds is None:
+                    assumptions.append("未提供作物类型/物候期阈值，长势按本批平均株高33%/67%分位数进行相对分级")
 
         if "50年一遇" in prompt or "50 年一遇" in prompt:
             dem_ref = prepare_dem()
@@ -979,6 +987,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         self._normalize_crs_planning(task, plan)
         self._normalize_size_classification(plan)
         self._accept_default_floor_parameters(task, plan)
+        self._accept_executable_default_parameters(task, plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -1349,8 +1358,12 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     @classmethod
     def _normalize_directory_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
-        """Bind optical and nDSM/CHM files automatically for forest height tasks."""
-        if task.workflow or "高度" not in task.prompt or not cls._has_discovered_directory_assets(task):
+        """Bind optical and height files safely for forest height/closure workflows."""
+        if (
+            task.workflow
+            or not cls._has_discovered_directory_assets(task)
+            or not any(term in task.prompt.lower() for term in ("高度", "树高", "chm", "郁闭度", "冠层"))
+        ):
             return
         prompt = task.prompt.lower()
         if not any(term in prompt for term in ("林地", "森林")):
@@ -1373,16 +1386,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         if not input_is_height and dtm_id is None:
             return
 
-        height_inputs: dict[str, Any] = {
-            "polygons": "node:forest_vector",
-            "surface": f"asset:{surface_id}",
-        }
-        if not input_is_height and dtm_id:
-            height_inputs["ground"] = f"asset:{dtm_id}"
-        plan.name = "林地提取与最高高度计算"
-        plan.summary = "自动识别目录中的光学影像与 LiDAR 高度栅格，提取林地并统计每个林地图斑最高高度。"
-        plan.intents = ["提取林地", "计算林地最高高度"]
-        plan.nodes = [
+        nodes = [
             *prefix_nodes,
             WorkflowNode(
                 id="forest_model",
@@ -1407,40 +1411,137 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 },
                 title="林地掩膜矢量化",
             ),
-            WorkflowNode(
-                id="forest_max_height",
-                tool="vector_surface_height_stats",
-                depends_on=["forest_vector"],
-                inputs=height_inputs,
-                arguments={
-                    "statistic": "max",
-                    "input_is_height": input_is_height,
-                    "field": "max_h_m",
-                    "minimum_height": task.parameters.get("minimum_height", 0),
-                    **{
-                        key: task.parameters[key]
-                        for key in (
-                            "height_scale",
-                            "height_offset",
-                            "height_unit",
-                            "ground_scale",
-                            "ground_offset",
-                            "auto_height_scale",
-                        )
-                        if task.parameters.get(key) is not None
-                    },
-                    "format": "shp",
-                },
-                title="林地最高高度统计",
-            ),
         ]
+        height_ref = f"asset:{surface_id}"
+        height_dependencies = ["forest_vector"]
+        if not input_is_height and dtm_id:
+            nodes.append(
+                WorkflowNode(
+                    id="forest_chm",
+                    tool="raster_surface_difference",
+                    inputs={
+                        "surface": f"asset:{surface_id}",
+                        "ground": f"asset:{dtm_id}",
+                    },
+                    arguments={
+                        "minimum_height": task.parameters.get("minimum_height", 0),
+                        "filename": "forest_chm.tif",
+                    },
+                    title="DSM减DTM生成CHM",
+                )
+            )
+            height_ref = "node:forest_chm"
+            height_dependencies.append("forest_chm")
+
+        structure_requested = any(
+            term in prompt for term in ("郁闭度", "平均树高", "最高树高", "树高", "chm", "冠层")
+        )
+        assumptions: list[str] = [
+            f"已自动识别光学输入：{optical_label}，只向林地模型传入光学影像并排除 nDSM/DSM/DTM",
+        ]
+        intents = ["提取林地"]
+        if structure_requested:
+            closure_requested = "郁闭度" in prompt
+            canopy_threshold = task.parameters.get("canopy_height_threshold", 2.0)
+            closure_thresholds = task.parameters.get("canopy_closure_thresholds", [0.4, 0.7])
+            structure_arguments: dict[str, Any] = {
+                "cover_height_threshold": canopy_threshold,
+                "classification_metric": "closure",
+                "minimum_height": task.parameters.get("minimum_height", 0),
+                "input_is_height": True,
+                "auto_height_scale": task.parameters.get("auto_height_scale", True),
+                "all_touched": task.parameters.get("all_touched", True),
+                "format": "shp",
+                **{
+                    key: task.parameters[key]
+                    for key in ("height_scale", "height_offset", "height_unit")
+                    if task.parameters.get(key) is not None
+                },
+            }
+            if closure_requested:
+                structure_arguments.update(
+                    {
+                        "class_thresholds": closure_thresholds,
+                        "class_labels": task.parameters.get(
+                            "canopy_closure_labels",
+                            ["低郁闭度", "中郁闭度", "高郁闭度"],
+                        ),
+                        "class_field": "close_cls",
+                    }
+                )
+                intents.append("郁闭度分级统计")
+                if task.parameters.get("canopy_height_threshold") is None:
+                    assumptions.append("郁闭度采用探索性默认冠层最低高度2m")
+                if task.parameters.get("canopy_closure_thresholds") is None:
+                    assumptions.append("郁闭度采用探索性默认分级阈值0.4/0.7（低/中/高），需结合本地树种和物候期复核")
+            nodes.append(
+                WorkflowNode(
+                    id="forest_structure",
+                    tool="vegetation_zonal_metrics",
+                    depends_on=height_dependencies,
+                    inputs={
+                        "polygons": "node:forest_vector",
+                        "height": height_ref,
+                    },
+                    arguments=structure_arguments,
+                    title="林地平均/最高树高与郁闭度统计",
+                )
+            )
+            intents.extend(["计算林地平均树高", "计算林地最高树高"])
+            plan.name = "林地提取与CHM结构分析"
+            plan.summary = "自动区分多景光学影像与 LiDAR 高度数据，提取林地并统计平均/最高树高和郁闭度。"
+        else:
+            height_inputs: dict[str, Any] = {
+                "polygons": "node:forest_vector",
+                "surface": f"asset:{surface_id}",
+            }
+            if not input_is_height and dtm_id:
+                height_inputs["ground"] = f"asset:{dtm_id}"
+            nodes.append(
+                WorkflowNode(
+                    id="forest_max_height",
+                    tool="vector_surface_height_stats",
+                    depends_on=["forest_vector"],
+                    inputs=height_inputs,
+                    arguments={
+                        "statistic": "max",
+                        "input_is_height": input_is_height,
+                        "field": "max_h_m",
+                        "minimum_height": task.parameters.get("minimum_height", 0),
+                        "auto_height_scale": task.parameters.get("auto_height_scale", True),
+                        "all_touched": task.parameters.get("all_touched", True),
+                        **{
+                            key: task.parameters[key]
+                            for key in (
+                                "height_scale",
+                                "height_offset",
+                                "height_unit",
+                                "ground_scale",
+                                "ground_offset",
+                            )
+                            if task.parameters.get(key) is not None
+                        },
+                        "format": "shp",
+                    },
+                    title="林地最高高度统计",
+                )
+            )
+            intents.append("计算林地最高高度")
+            plan.name = "林地提取与最高高度计算"
+            plan.summary = "自动识别目录中的光学影像与 LiDAR 高度栅格，提取林地并统计每个林地图斑最高高度。"
+
+        plan.nodes = nodes
+        plan.intents = list(dict.fromkeys(intents))
         plan.missing_requirements = []
         plan.tool_requests = []
         height_label = "nDSM/CHM" if input_is_height else "DSM-DTM"
-        plan.assumptions = [
-            f"已自动识别光学输入：{optical_label}",
-            f"已按目录文件名自动识别 {height_label} 高度数据 {Path(next(asset.uri for asset in task.inputs if asset.id == surface_id)).name}",
-        ]
+        assumptions.append(
+            f"已按目录文件名自动识别 {height_label} 高度数据 "
+            f"{Path(next(asset.uri for asset in task.inputs if asset.id == surface_id)).name}"
+        )
+        if input_is_height and "chm" in prompt:
+            assumptions.append("输入 nDSM/CHM 已是相对地面高度栅格，本任务直接作为 CHM 使用，无需再减 DTM")
+        plan.assumptions = assumptions
 
     @staticmethod
     def _accept_default_floor_parameters(task: TaskRequest, plan: WorkflowPlan) -> None:
@@ -1483,6 +1584,99 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                 f"低层≤{int(node.arguments['low_max_floors'])}层、"
                 f"多层≤{int(node.arguments['mid_max_floors'])}层；该口径属于探索性估算，需结合当地标准复核"
             )
+
+    @staticmethod
+    def _accept_executable_default_parameters(task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Convert scientifically defensible defaults from blockers into report assumptions."""
+        removable_terms: set[str] = set()
+        default_notes: list[str] = []
+        for node in plan.nodes:
+            if node.tool == "vegetation_zonal_metrics":
+                metric = str(node.arguments.get("classification_metric", "closure")).lower()
+                if metric == "closure":
+                    cover = node.arguments.setdefault(
+                        "cover_height_threshold",
+                        task.parameters.get("canopy_height_threshold", 2.0),
+                    )
+                    thresholds = node.arguments.get("class_thresholds")
+                    if thresholds is None and any(term in task.prompt for term in ("分级", "等级", "出图")):
+                        thresholds = task.parameters.get("canopy_closure_thresholds", [0.4, 0.7])
+                        node.arguments["class_thresholds"] = thresholds
+                        node.arguments.setdefault("class_labels", ["低郁闭度", "中郁闭度", "高郁闭度"])
+                        node.arguments.setdefault("class_field", "close_cls")
+                    try:
+                        valid = float(cover) >= 0
+                        if thresholds is not None:
+                            valid = (
+                                valid
+                                and len(thresholds) == 2
+                                and 0 <= float(thresholds[0]) < float(thresholds[1]) <= 1
+                            )
+                    except (TypeError, ValueError):
+                        valid = False
+                    if valid:
+                        removable_terms.update(
+                            {
+                                "cover_height_threshold",
+                                "class_thresholds",
+                                "canopy_height_threshold",
+                                "canopy_closure_thresholds",
+                                "郁闭度分级",
+                                "冠层最低高度",
+                            }
+                        )
+                        threshold_text = (
+                            f"、分级阈值 {float(thresholds[0]):g}/{float(thresholds[1]):g}"
+                            if thresholds is not None
+                            else ""
+                        )
+                        default_notes.append(
+                            f"郁闭度采用可执行探索性口径：冠层最低高度 {float(cover):g}m"
+                            f"{threshold_text}；结果按本地树种和物候期复核"
+                        )
+            elif node.tool == "cropland_slope_classify":
+                thresholds = node.arguments.setdefault(
+                    "slope_thresholds",
+                    task.parameters.get("slope_thresholds", [15, 25]),
+                )
+                try:
+                    valid = len(thresholds) == 2 and 0 <= float(thresholds[0]) < float(thresholds[1])
+                except (TypeError, ValueError):
+                    valid = False
+                if valid:
+                    removable_terms.update({"slope_thresholds", "坡度阈值", "陡坡耕地"})
+                    default_notes.append(
+                        f"耕地坡度采用通用三级阈值：<{float(thresholds[0]):g}°、"
+                        f"{float(thresholds[0]):g}–{float(thresholds[1]):g}°、>{float(thresholds[1]):g}°"
+                    )
+            elif node.tool == "raster_height_strata":
+                thresholds = node.arguments.setdefault(
+                    "height_thresholds",
+                    task.parameters.get("vegetation_height_thresholds", [0.5, 3.0]),
+                )
+                try:
+                    valid = len(thresholds) == 2 and 0 <= float(thresholds[0]) < float(thresholds[1])
+                except (TypeError, ValueError):
+                    valid = False
+                if valid:
+                    removable_terms.update({"vegetation_height_thresholds", "height_thresholds", "乔木/灌木/草地", "高度分层"})
+                    default_notes.append(
+                        f"乔灌草采用探索性高度阈值：草地<{float(thresholds[0]):g}m、"
+                        f"灌木<{float(thresholds[1]):g}m、乔木≥{float(thresholds[1]):g}m"
+                    )
+
+        if removable_terms:
+            retained: list[str] = []
+            removed: list[str] = []
+            for requirement in plan.missing_requirements:
+                lowered = requirement.lower()
+                if any(term.lower() in lowered for term in removable_terms):
+                    removed.append(requirement)
+                else:
+                    retained.append(requirement)
+            if removed:
+                plan.missing_requirements = retained
+        plan.assumptions.extend(default_notes)
 
     @staticmethod
     def _preserve_batch_model_artifacts(plan: WorkflowPlan) -> None:
