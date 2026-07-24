@@ -27,6 +27,8 @@
   只接收已识别的光学影像，自动排除 nDSM/DSM/DTM。
 - 多景光学影像汇集优先使用符号链接或硬链接；平台禁止链接或输入、输出处于不同挂载点时，
   自动复制选中的光学影像和附属文件继续执行，并在报告中记录额外磁盘占用提示。
+- 楼层反演会保留 nDSM 无有效高度的建筑并标记 `floors=0`、`floor_cls=无有效高度`；
+  高层、多层、低层占比仅按具有有效高度的建筑计算，避免空值中断整个长时间任务。
 - 面积计算默认使用 `ESRI:102025`（Asia North Albers Equal Area Conic），也可通过 `area_crs` 覆盖。
 - 解译成果统计、面积占比、船只尺寸分类、建筑体量、屋顶光伏潜力等领域工具。
 - 每次成功任务输出 `report.json`、`report.md`、空间成果和错误/模型日志。
@@ -91,7 +93,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.16-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.17-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -127,7 +129,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.16-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.17-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -135,7 +137,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.16-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.17-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

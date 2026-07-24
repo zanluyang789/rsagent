@@ -407,17 +407,47 @@ def building_floor_estimate(context: ToolContext, inputs: dict[str, Any], argume
     gdf = gpd.read_file(_uri(source))
     if height_field not in gdf.columns:
         raise NeedsInputError(f"建筑高度结果缺少字段 {height_field}")
-    heights = gdf[height_field].astype(float)
-    floors = np.maximum(1, np.rint(heights / floor_height)).astype(int)
+    heights = gdf[height_field].astype(float).to_numpy()
+    valid_height = np.isfinite(heights)
+    floors = np.zeros(len(gdf), dtype="int64")
+    floors[valid_height] = np.maximum(
+        1,
+        np.rint(heights[valid_height] / floor_height),
+    ).astype("int64")
+    floor_classes = np.full(len(gdf), "无有效高度", dtype=object)
+    floor_classes[valid_height & (floors <= low_max)] = "低层"
+    floor_classes[valid_height & (floors > low_max) & (floors <= mid_max)] = "多层"
+    floor_classes[valid_height & (floors > mid_max)] = "高层"
     gdf["floors"] = floors
-    gdf["floor_cls"] = ["低层" if value <= low_max else "多层" if value <= mid_max else "高层" for value in floors]
-    counts = {str(key): int(value) for key, value in gdf["floor_cls"].value_counts().to_dict().items()}
-    total = max(len(gdf), 1)
-    ratios = {key: value / total for key, value in counts.items()}
+    gdf["floor_cls"] = floor_classes
+    gdf["height_ok"] = valid_height.astype("uint8")
+    classified = gdf.loc[valid_height, "floor_cls"]
+    counts = {str(key): int(value) for key, value in classified.value_counts().to_dict().items()}
+    valid_count = int(valid_height.sum())
+    invalid_count = int(len(gdf) - valid_count)
+    ratios = {key: value / valid_count for key, value in counts.items()} if valid_count else {}
     output = _output_path(context, {**arguments, "format": arguments.get("format", "shp")}, "building_floors", ".shp")
     _write_vector(gdf, output)
     artifacts = [_artifact(output, "建筑物楼层及高多低层分类")]
     packaged = _package_shapefile(output)
     if packaged:
         artifacts.append(packaged)
-    return ToolResult(artifacts=artifacts, metrics={"feature_count": len(gdf), "floor_height_m": floor_height, "class_counts": counts, "class_ratios": ratios})
+    warnings: list[str] = []
+    if invalid_count:
+        warnings.append(
+            f"{invalid_count} 个建筑图斑没有有限高度值，已保留图斑并写入 floors=0、"
+            "floor_cls=无有效高度；高层/多层/低层占比仅按具有有效高度的建筑计算"
+        )
+    return ToolResult(
+        artifacts=artifacts,
+        metrics={
+            "feature_count": len(gdf),
+            "valid_height_count": valid_count,
+            "invalid_height_count": invalid_count,
+            "height_coverage_ratio": valid_count / len(gdf) if len(gdf) else 0.0,
+            "floor_height_m": floor_height,
+            "class_counts": counts,
+            "class_ratios": ratios,
+        },
+        warnings=warnings,
+    )
