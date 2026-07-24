@@ -39,7 +39,7 @@ def _raster_files(value: Any, recursive: bool = True) -> list[Path]:
 
 
 def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
-    """Build a lightweight directory of links for a selected raster batch."""
+    """Build a model input directory, copying files only when links are unavailable."""
     value = inputs.get("rasters") if inputs.get("rasters") is not None else inputs.get("input")
     if value is None:
         raise NeedsInputError("影像汇集缺少栅格输入")
@@ -49,19 +49,32 @@ def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], argume
     output_dir = Path(context.output_dir) / context.node_id / "rasters"
     output_dir.mkdir(parents=True, exist_ok=True)
     linked: list[str] = []
+    materialization_counts = {"symlink": 0, "hardlink": 0, "copy": 0}
 
-    def link_file(source: Path, target: Path) -> None:
+    def stage_file(source: Path, target: Path) -> None:
         if target.exists() or target.is_symlink():
             target.unlink()
         try:
             target.symlink_to(source.resolve())
+            materialization_counts["symlink"] += 1
         except OSError:
             try:
                 target.hardlink_to(source)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"无法为模型创建轻量影像输入目录：{source}；请确保输入和输出位于共享文件系统并允许创建符号链接"
-                ) from exc
+                materialization_counts["hardlink"] += 1
+            except OSError:
+                if not bool(arguments.get("copy_fallback", True)):
+                    raise RuntimeError(
+                        f"无法为模型创建轻量影像输入目录：{source}；"
+                        "符号链接和硬链接均不可用，且 copy_fallback=false"
+                    )
+                try:
+                    shutil.copy2(source, target)
+                    materialization_counts["copy"] += 1
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"无法为模型准备影像输入：{source}；"
+                        "符号链接、硬链接和文件复制均失败，请检查输入读取及输出写入权限和剩余空间"
+                    ) from exc
 
     used_names: set[str] = set()
     for index, source in enumerate(rasters, start=1):
@@ -70,13 +83,21 @@ def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], argume
             name = f"{index}_{name}"
         used_names.add(name.lower())
         target = output_dir / name
-        link_file(source, target)
+        stage_file(source, target)
         linked.append(str(source))
         if bool(arguments.get("include_sidecars", True)):
             for suffix in (".aux.xml", ".ovr"):
                 sidecar = Path(f"{source}{suffix}")
                 if sidecar.is_file():
-                    link_file(sidecar, Path(f"{target}{suffix}"))
+                    stage_file(sidecar, Path(f"{target}{suffix}"))
+
+    warnings: list[str] = []
+    if materialization_counts["copy"]:
+        warnings.append(
+            f"共享文件系统不支持符号链接/跨文件系统硬链接，已自动复制 "
+            f"{materialization_counts['copy']} 个影像或附属文件到模型输入目录；"
+            "任务可以继续，但会增加临时磁盘占用和准备时间"
+        )
 
     return ToolResult(
         artifacts=[
@@ -87,7 +108,12 @@ def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], argume
                 title="模型批量影像输入目录",
             )
         ],
-        metrics={"raster_count": len(rasters), "sources": linked},
+        metrics={
+            "raster_count": len(rasters),
+            "sources": linked,
+            "staging_methods": materialization_counts,
+        },
+        warnings=warnings,
     )
 
 
