@@ -409,3 +409,88 @@ def test_separate_optical_and_ndsm_directories_are_bound_automatically(tmp_path:
     assert Path(surface.uri).name == "N-DSM-all.tif"
     assert plan.nodes[2].arguments["input_is_height"] is True
     assert not plan.missing_requirements
+
+
+def test_mixed_directory_building_floor_plan_uses_only_optical_inputs_and_defaults(tmp_path: Path) -> None:
+    (tmp_path / "Tile_12_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (tmp_path / "Tile_9_wgs84.tif").write_bytes(b"not-a-real-raster")
+    (tmp_path / "N-DSM-all.tif").write_bytes(b"not-a-real-raster")
+    task = TaskRequest.from_message(
+        {
+            "taskId": "building-floor-directory",
+            "messageContent": {
+                "prompt": "提取建筑物，结合 lidar 反演楼层，输出带层数属性的 shp 并统计高层/多层/低层占比",
+                "inputs": [{"id": "data_input_dir1", "uri": str(tmp_path), "kind": "directory"}],
+            },
+        }
+    )
+    settings = Settings(output_root=tmp_path / "outputs", deepseek_api_key=None)
+    models = ModelRegistry(
+        [
+            ModelSpec(
+                id="all-class",
+                title="七分类",
+                capabilities=["building_instance_segmentation"],
+                output_kind="raster",
+            )
+        ]
+    )
+
+    plan = Planner(settings, build_tool_registry(), models).plan(task)
+
+    assert [node.tool for node in plan.nodes] == [
+        "raster_stage_collection",
+        "model_inference",
+        "categorical_mask_to_vector",
+        "vector_surface_height_stats",
+        "building_floor_estimate",
+    ]
+    by_id = {asset.id: asset for asset in task.inputs}
+    staged = plan.nodes[0].inputs["rasters"]
+    assert {
+        Path(by_id[value.removeprefix("asset:")].uri).name for value in staged
+    } == {
+        "Tile_12_wgs84.tif",
+        "Tile_9_wgs84.tif",
+    }
+    assert all("N-DSM" not in Path(by_id[value.removeprefix("asset:")].uri).name for value in staged)
+    assert plan.nodes[1].inputs["input"] == "node:building_optical_batch"
+    assert plan.nodes[3].arguments["statistic"] == "mean"
+    assert plan.nodes[3].arguments["auto_height_scale"] is True
+    assert plan.nodes[3].arguments["all_touched"] is True
+    assert plan.nodes[4].arguments["floor_height_m"] == 3.0
+    assert plan.nodes[4].arguments["low_max_floors"] == 3
+    assert plan.nodes[4].arguments["mid_max_floors"] == 9
+    assert any("探索性默认值" in item for item in plan.assumptions)
+    assert not plan.missing_requirements
+
+
+def test_valid_floor_defaults_are_not_blocking_requirements() -> None:
+    task = TaskRequest(prompt="反演楼层")
+    plan = WorkflowPlan.model_validate(
+        {
+            "name": "floor-defaults",
+            "nodes": [
+                {
+                    "id": "floor",
+                    "tool": "building_floor_estimate",
+                    "inputs": {"input": "asset:buildings"},
+                    "arguments": {
+                        "height_field": "avg_h_m",
+                        "floor_height_m": 3.0,
+                        "low_max_floors": 3,
+                        "mid_max_floors": 9,
+                    },
+                }
+            ],
+            "missing_requirements": [
+                "平均层高（floor_height_m）未由用户指定，暂用默认值3.0米，需用户确认",
+                "低层/多层/高层分类标准未由用户指定，暂用默认值3层/9层，需用户确认",
+            ],
+        }
+    )
+
+    Planner._accept_default_floor_parameters(task, plan)
+
+    assert not plan.missing_requirements
+    assert any("不再阻断任务" in item for item in plan.assumptions)

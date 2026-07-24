@@ -22,6 +22,9 @@
   （`高度(m)=DN×0.1`，例如 `220→22.0m`），并把推断条件和换算依据写入报告；可用
   `height_scale`、`height_offset` 显式覆盖。
 - 高度分区统计会先裁到高度栅格范围，并默认使用 `all_touched` 覆盖小图斑，减少小建筑和边缘图斑漏算。
+- 建筑楼层反演未提供业务口径时采用可执行的探索性默认值：平均层高3m、低层≤3层、
+  多层≤9层、高层>9层；默认值写入报告但不再触发 `needs_input`。混合目录中的批量建筑模型
+  只接收已识别的光学影像，自动排除 nDSM/DSM/DTM。
 - 面积计算默认使用 `ESRI:102025`（Asia North Albers Equal Area Conic），也可通过 `area_crs` 覆盖。
 - 解译成果统计、面积占比、船只尺寸分类、建筑体量、屋顶光伏潜力等领域工具。
 - 每次成功任务输出 `report.json`、`report.md`、空间成果和错误/模型日志。
@@ -86,7 +89,7 @@ docker compose up -d
 ARM64 构建：
 
 ```bash
-docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-arm64 --load .
+docker buildx build --platform linux/arm64 -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.15-arm64 --load .
 ```
 
 Agent 主程序本身只依赖通用 CPU 库。NPU 厂商运行时通常和设备、驱动强绑定，推荐以下三种接法：
@@ -122,7 +125,7 @@ JOB 模式；设置为 `kafka` 可强制作为常驻消费者运行。
 ```bash
 docker build --pull=false -f Dockerfile.code \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-platform-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.15-platform-job-arm64 .
 ```
 
 如果平台不会传 `--env-file`，使用现场专用 Dockerfile，把固定的 DeepSeek、Kafka 和路径配置直接写入镜像：
@@ -130,7 +133,7 @@ docker build --pull=false -f Dockerfile.code \
 ```bash
 docker build --pull=false -f Dockerfile.site-job \
   --build-arg BASE_AGENT_IMAGE=rs-analysis-agent:0.4.0-arm64 \
-  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.14-site-job-arm64 .
+  -t 192.168.100.41:5005/cangling/rs-analysis-agent:0.5.15-site-job-arm64 .
 ```
 
 平台仍须按任务注入 `AGENT_PROMPT`、`KAFKA_TASK_ID`、`DATA_INPUT_DIR*` 和 `DATA_OUTPUT_DIR`，固定配置可由同名环境变量覆盖。

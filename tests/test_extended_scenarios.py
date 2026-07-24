@@ -146,6 +146,20 @@ def test_ecology_agriculture_flood_and_floor_plans() -> None:
     floor_plan = _planner("building_instance_segmentation").plan(floors)
     assert any(node.tool == "building_floor_estimate" for node in floor_plan.nodes)
 
+    default_floors = _task(
+        "提取建筑物，结合 lidar 反演楼层并统计高层/多层/低层占比",
+        [
+            {"id": "optical", "uri": "/data/building.tif", "role": "optical", "kind": "raster"},
+            {"id": "ndsm", "uri": "/data/ndsm.tif", "role": "lidar_ndsm", "kind": "raster"},
+        ],
+    )
+    default_floor_plan = _planner("building_instance_segmentation").plan(default_floors)
+    default_floor_node = next(node for node in default_floor_plan.nodes if node.tool == "building_floor_estimate")
+    assert default_floor_node.arguments["floor_height_m"] == 3.0
+    assert default_floor_node.arguments["low_max_floors"] == 3
+    assert default_floor_node.arguments["mid_max_floors"] == 9
+    assert not default_floor_plan.missing_requirements
+
 
 def test_lai_biomass_crop_growth_strata_and_missing_inputs() -> None:
     inversion = _task(

@@ -653,24 +653,36 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             building_height_result = add_lidar_height(f"node:{building_node}", "建筑物", "mean", "avg_h_m")
             intents.append("building_lidar_mean_height")
         if building_node and any(word in prompt for word in ("楼层", "层数")):
-            required_floor_parameters = ("floor_height_m", "low_max_floors", "mid_max_floors")
-            absent = [key for key in required_floor_parameters if task.parameters.get(key) is None]
-            if absent:
-                missing.append(f"楼层反演需要业务参数 {absent}；智能体不会自行猜测层高和高/多/低层标准")
+            try:
+                floor_height = float(task.parameters.get("floor_height_m", 3.0))
+                low_max = int(task.parameters.get("low_max_floors", 3))
+                mid_max = int(task.parameters.get("mid_max_floors", 9))
+            except (TypeError, ValueError):
+                floor_height, low_max, mid_max = 0.0, 0, 0
+            if floor_height <= 0 or low_max < 1 or mid_max <= low_max:
+                missing.append("楼层参数无效：需要 floor_height_m>0、low_max_floors>=1 且 mid_max_floors>low_max_floors")
             elif building_height_result:
                 add(
                     "building_floor_estimate",
                     {"input": building_height_result},
                     {
                         "height_field": "avg_h_m",
-                        "floor_height_m": task.parameters["floor_height_m"],
-                        "low_max_floors": task.parameters["low_max_floors"],
-                        "mid_max_floors": task.parameters["mid_max_floors"],
+                        "floor_height_m": floor_height,
+                        "low_max_floors": low_max,
+                        "mid_max_floors": mid_max,
                         "format": "shp",
                     },
                     "建筑楼层反演及高层/多层/低层占比",
                 )
                 intents.append("building_floor_estimation")
+                if any(
+                    task.parameters.get(key) is None
+                    for key in ("floor_height_m", "low_max_floors", "mid_max_floors")
+                ):
+                    assumptions.append(
+                        f"楼层反演采用探索性默认值：平均层高 {floor_height:g}m、"
+                        f"低层≤{low_max}层、多层≤{mid_max}层、高层>{mid_max}层；结果需结合当地标准复核"
+                    )
 
         forest_node = capability_nodes.get("forest_segmentation")
         if forest_node and "lidar" in prompt and any(word in prompt for word in ("最高", "高度")) and not any(
@@ -957,6 +969,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
 
     def _finalize(self, task: TaskRequest, plan: WorkflowPlan) -> WorkflowPlan:
         self._normalize_raster_overlap_workflow(task, plan)
+        self._normalize_directory_building_height_workflow(task, plan)
         self._normalize_directory_height_workflow(task, plan)
         self._expand_categorical_model_outputs(task, plan)
         self._preserve_batch_model_artifacts(plan)
@@ -965,6 +978,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         self._normalize_single_artifact_inputs(plan)
         self._normalize_crs_planning(task, plan)
         self._normalize_size_classification(plan)
+        self._accept_default_floor_parameters(task, plan)
         self._validate_tools(plan)
         available_assets = {asset.id for asset in task.inputs}
         missing_asset_references: dict[str, list[str]] = {}
@@ -1055,7 +1069,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.tool_requests = []
         plan.assumptions = [
             "目录中的两个 TIF 由工具自动发现，无需分别提供资产 ID",
-            "相交区按影像地理覆盖外框计算，不假设有效像元值为1",
+            "相交区按影像地理覆盖外框计算，不读取像元分类值",
         ]
 
     @staticmethod
@@ -1141,19 +1155,21 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             return "sar"
         return "optical"
 
-    @classmethod
-    def _normalize_directory_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
-        """Bind optical and nDSM/CHM files automatically for forest height tasks."""
-        if task.workflow or "高度" not in task.prompt or not any(
+    @staticmethod
+    def _has_discovered_directory_assets(task: TaskRequest) -> bool:
+        return any(
             asset.metadata.get("discovered_from_directory")
             or asset.metadata.get("discovered_raster_roles")
             or asset.metadata.get("role_inferred_from_filename")
             for asset in task.inputs
-        ):
-            return
-        prompt = task.prompt.lower()
-        if not any(term in prompt for term in ("林地", "森林")):
-            return
+        )
+
+    @classmethod
+    def _directory_optical_input(
+        cls,
+        task: TaskRequest,
+        prefix: str,
+    ) -> tuple[list[WorkflowNode], str, str, list[str]] | None:
         pure_optical_directories = [
             asset
             for asset in task.inputs
@@ -1167,6 +1183,52 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             if asset.kind.value == "raster"
             and any(term in f"{asset.id} {asset.role}".lower() for term in ("optical", "光学", "航空", "影像"))
         ]
+        if not pure_optical_directories and not optical_assets:
+            return None
+        if len(pure_optical_directories) == 1 and not optical_assets:
+            return [], f"asset:{pure_optical_directories[0].id}", Path(pure_optical_directories[0].uri).name, []
+        if not pure_optical_directories and len(optical_assets) == 1:
+            return [], f"asset:{optical_assets[0].id}", Path(optical_assets[0].uri).name, []
+
+        optical_sources = [
+            *[f"asset:{asset.id}" for asset in pure_optical_directories],
+            *[f"asset:{asset.id}" for asset in optical_assets],
+        ]
+        optical_count = sum(
+            int(asset.metadata.get("discovered_raster_count") or 0)
+            for asset in pure_optical_directories
+        ) + len(optical_assets)
+        stage_id = f"{prefix}_optical_batch"
+        return (
+            [
+                WorkflowNode(
+                    id=stage_id,
+                    tool="raster_stage_collection",
+                    inputs={"rasters": optical_sources},
+                    arguments={"include_sidecars": True},
+                    title="汇集多景光学影像输入",
+                )
+            ],
+            f"node:{stage_id}",
+            f"{optical_count} 景光学影像",
+            [stage_id],
+        )
+
+    @classmethod
+    def _normalize_directory_building_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Build a safe optical-only building height/floor workflow for mixed directories."""
+        prompt = task.prompt.lower()
+        if (
+            task.workflow
+            or not cls._has_discovered_directory_assets(task)
+            or not any(term in prompt for term in ("建筑", "房屋"))
+            or not any(term in prompt for term in ("高度", "楼层", "层数"))
+        ):
+            return
+        optical_input = cls._directory_optical_input(task, "building")
+        if optical_input is None:
+            return
+        prefix_nodes, optical_ref, optical_label, model_dependencies = optical_input
         height_id = cls._asset_by_role(
             task,
             ("ndsm", "chm", "canopy_height", "归一化高度", "冠层高度"),
@@ -1175,42 +1237,141 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         dsm_id = cls._asset_by_role(task, ("dsm", "surface", "表面模型"), {"raster"})
         dtm_id = cls._asset_by_role(task, ("dtm", "dem", "ground", "terrain", "地面", "地形"), {"raster"})
         surface_id = height_id or dsm_id
-        if (not pure_optical_directories and not optical_assets) or surface_id is None:
+        if surface_id is None:
             return
         input_is_height = height_id is not None
         if not input_is_height and dtm_id is None:
             return
 
-        prefix_nodes: list[WorkflowNode] = []
-        if len(pure_optical_directories) == 1 and not optical_assets:
-            optical_ref = f"asset:{pure_optical_directories[0].id}"
-            optical_label = Path(pure_optical_directories[0].uri).name
-            model_dependencies: list[str] = []
-        elif not pure_optical_directories and len(optical_assets) == 1:
-            optical_ref = f"asset:{optical_assets[0].id}"
-            optical_label = Path(optical_assets[0].uri).name
-            model_dependencies = []
-        else:
-            optical_sources = [
-                *[f"asset:{asset.id}" for asset in pure_optical_directories],
-                *[f"asset:{asset.id}" for asset in optical_assets],
-            ]
-            optical_count = sum(
-                int(asset.metadata.get("discovered_raster_count") or 0)
-                for asset in pure_optical_directories
-            ) + len(optical_assets)
-            optical_ref = "node:forest_optical_batch"
-            optical_label = f"{optical_count} 景光学影像"
-            model_dependencies = ["forest_optical_batch"]
-            prefix_nodes.append(
-                WorkflowNode(
-                    id="forest_optical_batch",
-                    tool="raster_stage_collection",
-                    inputs={"rasters": optical_sources},
-                    arguments={"include_sidecars": True},
-                    title="汇集多景光学影像输入",
+        floor_requested = any(term in prompt for term in ("楼层", "层数", "高层", "多层", "低层"))
+        statistic = "mean" if floor_requested or "平均" in prompt else "max"
+        height_field = "avg_h_m" if statistic == "mean" else "max_h_m"
+        height_inputs: dict[str, Any] = {
+            "polygons": "node:building_vector",
+            "surface": f"asset:{surface_id}",
+        }
+        if not input_is_height and dtm_id:
+            height_inputs["ground"] = f"asset:{dtm_id}"
+        height_arguments: dict[str, Any] = {
+            "statistic": statistic,
+            "input_is_height": input_is_height,
+            "field": height_field,
+            "minimum_height": task.parameters.get("minimum_height", 0),
+            "auto_height_scale": task.parameters.get("auto_height_scale", True),
+            "all_touched": task.parameters.get("all_touched", True),
+            "format": "shp",
+            **{
+                key: task.parameters[key]
+                for key in ("height_scale", "height_offset", "height_unit", "ground_scale", "ground_offset")
+                if task.parameters.get(key) is not None
+            },
+        }
+        nodes = [
+            *prefix_nodes,
+            WorkflowNode(
+                id="building_model",
+                tool="model_inference",
+                depends_on=model_dependencies,
+                inputs={"input": optical_ref},
+                arguments={"capability": "building_instance_segmentation", "accelerator": "auto"},
+                title="光学影像建筑分割",
+            ),
+            WorkflowNode(
+                id="building_vector",
+                tool="categorical_mask_to_vector",
+                depends_on=["building_model"],
+                inputs={"input": "node:building_model"},
+                arguments={
+                    "class_value": 1,
+                    "class_name": "建筑",
+                    "band": 1,
+                    "merge_adjacent": True,
+                    "minimum_pixels": 1,
+                    "format": "gpkg",
+                },
+                title="建筑掩膜矢量化",
+            ),
+            WorkflowNode(
+                id="building_height",
+                tool="vector_surface_height_stats",
+                depends_on=["building_vector"],
+                inputs=height_inputs,
+                arguments=height_arguments,
+                title=f"建筑{'平均' if statistic == 'mean' else '最高'}高度统计",
+            ),
+        ]
+        assumptions = [
+            f"已自动识别光学输入：{optical_label}，只向建筑模型传入光学影像并排除 nDSM/DSM/DTM",
+            f"已自动识别高度数据：{Path(next(asset.uri for asset in task.inputs if asset.id == surface_id)).name}",
+        ]
+        intents = ["提取建筑", f"计算建筑{'平均' if statistic == 'mean' else '最高'}高度"]
+        missing: list[str] = []
+        if floor_requested:
+            try:
+                floor_height = float(task.parameters.get("floor_height_m", 3.0))
+                low_max = int(task.parameters.get("low_max_floors", 3))
+                mid_max = int(task.parameters.get("mid_max_floors", 9))
+            except (TypeError, ValueError):
+                floor_height, low_max, mid_max = 0.0, 0, 0
+            if floor_height <= 0 or low_max < 1 or mid_max <= low_max:
+                missing.append("楼层默认/指定参数无效：需要 floor_height_m>0、low_max_floors>=1 且 mid_max_floors>low_max_floors")
+            else:
+                nodes.append(
+                    WorkflowNode(
+                        id="building_floors",
+                        tool="building_floor_estimate",
+                        depends_on=["building_height"],
+                        inputs={"input": "node:building_height"},
+                        arguments={
+                            "height_field": height_field,
+                            "floor_height_m": floor_height,
+                            "low_max_floors": low_max,
+                            "mid_max_floors": mid_max,
+                            "format": "shp",
+                        },
+                        title="建筑楼层反演及高多低层统计",
+                    )
                 )
-            )
+                intents.extend(["反演建筑楼层", "统计高层/多层/低层占比"])
+                if any(task.parameters.get(key) is None for key in ("floor_height_m", "low_max_floors", "mid_max_floors")):
+                    assumptions.append(
+                        f"用户未提供完整楼层口径，采用探索性默认值：平均层高 {floor_height:g}m、"
+                        f"低层≤{low_max}层、多层≤{mid_max}层、高层>{mid_max}层；结果需结合当地标准复核"
+                    )
+
+        plan.name = "建筑提取与高度楼层统计" if floor_requested else "建筑提取与高度计算"
+        plan.summary = "自动区分目录中的多景光学影像和 LiDAR 高度栅格，提取建筑并完成高度与楼层统计。"
+        plan.intents = intents
+        plan.nodes = nodes
+        plan.missing_requirements = missing
+        plan.assumptions = assumptions
+        plan.tool_requests = []
+
+    @classmethod
+    def _normalize_directory_height_workflow(cls, task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Bind optical and nDSM/CHM files automatically for forest height tasks."""
+        if task.workflow or "高度" not in task.prompt or not cls._has_discovered_directory_assets(task):
+            return
+        prompt = task.prompt.lower()
+        if not any(term in prompt for term in ("林地", "森林")):
+            return
+        optical_input = cls._directory_optical_input(task, "forest")
+        if optical_input is None:
+            return
+        prefix_nodes, optical_ref, optical_label, model_dependencies = optical_input
+        height_id = cls._asset_by_role(
+            task,
+            ("ndsm", "chm", "canopy_height", "归一化高度", "冠层高度"),
+            {"raster"},
+        )
+        dsm_id = cls._asset_by_role(task, ("dsm", "surface", "表面模型"), {"raster"})
+        dtm_id = cls._asset_by_role(task, ("dtm", "dem", "ground", "terrain", "地面", "地形"), {"raster"})
+        surface_id = height_id or dsm_id
+        if surface_id is None:
+            return
+        input_is_height = height_id is not None
+        if not input_is_height and dtm_id is None:
+            return
 
         height_inputs: dict[str, Any] = {
             "polygons": "node:forest_vector",
@@ -1280,6 +1441,48 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
             f"已自动识别光学输入：{optical_label}",
             f"已按目录文件名自动识别 {height_label} 高度数据 {Path(next(asset.uri for asset in task.inputs if asset.id == surface_id)).name}",
         ]
+
+    @staticmethod
+    def _accept_default_floor_parameters(task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Treat valid exploratory floor defaults as assumptions instead of execution blockers."""
+        floor_nodes = [node for node in plan.nodes if node.tool == "building_floor_estimate"]
+
+        def valid(node: WorkflowNode) -> bool:
+            try:
+                floor_height = float(node.arguments.get("floor_height_m") or 0)
+                low_max = int(node.arguments.get("low_max_floors") or 0)
+                mid_max = int(node.arguments.get("mid_max_floors") or 0)
+            except (TypeError, ValueError):
+                return False
+            return floor_height > 0 and low_max >= 1 and mid_max > low_max
+
+        valid_nodes = [node for node in floor_nodes if valid(node)]
+        if not valid_nodes:
+            return
+        floor_terms = (
+            "floor_height_m",
+            "low_max_floors",
+            "mid_max_floors",
+            "平均层高",
+            "楼层分类",
+            "低层/多层/高层",
+            "高层/多层/低层",
+            "分类标准",
+        )
+        retained = [
+            requirement
+            for requirement in plan.missing_requirements
+            if not any(term in requirement for term in floor_terms)
+        ]
+        if len(retained) != len(plan.missing_requirements):
+            plan.missing_requirements = retained
+            node = valid_nodes[0]
+            plan.assumptions.append(
+                "楼层参数已具有可执行默认值，不再阻断任务："
+                f"平均层高 {float(node.arguments['floor_height_m']):g}m、"
+                f"低层≤{int(node.arguments['low_max_floors'])}层、"
+                f"多层≤{int(node.arguments['mid_max_floors'])}层；该口径属于探索性估算，需结合当地标准复核"
+            )
 
     @staticmethod
     def _preserve_batch_model_artifacts(plan: WorkflowPlan) -> None:
