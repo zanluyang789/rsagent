@@ -291,6 +291,60 @@ def test_chm_vegetation_slope_and_floor_tools_execute(tmp_path: Path) -> None:
     assert result.metrics["n5"]["class_counts"] == {"高层": 1, "多层": 1}
 
 
+def test_uint8_forest_ndsm_is_automatically_converted_from_decimeters(tmp_path: Path) -> None:
+    forest = tmp_path / "forest.gpkg"
+    gpd.GeoDataFrame({"id": [1]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:3857").to_file(
+        forest,
+        driver="GPKG",
+    )
+    ndsm = tmp_path / "N-DSM-all.tif"
+    height_dn = np.full((10, 10), 180, dtype="uint8")
+    height_dn[0, 0] = 220
+    with rasterio.open(
+        ndsm,
+        "w",
+        driver="GTiff",
+        width=10,
+        height=10,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=from_origin(0, 10, 1, 1),
+    ) as destination:
+        destination.write(height_dn, 1)
+    agent = AnalysisAgent(_settings(tmp_path))
+    result = agent.handle(
+        {
+            "taskId": "uint8-forest-ndsm",
+            "messageContent": {
+                "prompt": "结合 N-DSM 统计林地最高高度",
+                "inputs": [
+                    {"id": "forest", "uri": str(forest), "kind": "vector"},
+                    {"id": "ndsm", "uri": str(ndsm), "role": "lidar_ndsm", "kind": "raster"},
+                ],
+                "workflow": {
+                    "name": "uint8-height",
+                    "nodes": [
+                        {
+                            "id": "height",
+                            "tool": "vector_surface_height_stats",
+                            "inputs": {"polygons": "asset:forest", "surface": "asset:ndsm"},
+                            "arguments": {"statistic": "max", "input_is_height": True},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed", (result.error, result.missing_requirements, result.warnings)
+    assert result.metrics["height"]["overall_max_m"] == 22.0
+    assert result.metrics["height"]["height_scale"] == 0.1
+    assert result.metrics["height"]["height_scale_source"] == "inferred_uint8_decimeter"
+    assert "220→22.0m" in result.metrics["height"]["conversion_basis"]
+    assert any("自动高度单位换算" in warning for warning in result.warnings)
+
+
 def test_connected_inundation_and_carbon_execute(tmp_path: Path) -> None:
     dem = tmp_path / "dem.tif"
     _write_raster(dem, np.zeros((20, 20), dtype="float32"))

@@ -630,6 +630,18 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "field": field,
                     "input_is_height": input_is_height,
                     "minimum_height": task.parameters.get("minimum_height", 0),
+                    **{
+                        key: task.parameters[key]
+                        for key in (
+                            "height_scale",
+                            "height_offset",
+                            "height_unit",
+                            "ground_scale",
+                            "ground_offset",
+                            "auto_height_scale",
+                        )
+                        if task.parameters.get(key) is not None
+                    },
                     "format": "shp",
                 },
                 f"{label}{'平均' if statistic == 'mean' else '最高'}高度统计",
@@ -1244,6 +1256,18 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
                     "input_is_height": input_is_height,
                     "field": "max_h_m",
                     "minimum_height": task.parameters.get("minimum_height", 0),
+                    **{
+                        key: task.parameters[key]
+                        for key in (
+                            "height_scale",
+                            "height_offset",
+                            "height_unit",
+                            "ground_scale",
+                            "ground_offset",
+                            "auto_height_scale",
+                        )
+                        if task.parameters.get(key) is not None
+                    },
                     "format": "shp",
                 },
                 title="林地最高高度统计",

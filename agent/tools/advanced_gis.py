@@ -415,15 +415,114 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
     values: list[float] = []
     sample_counts: list[int] = []
     with ExitStack() as stack:
-        surface = stack.enter_context(rasterio.open(Path(_uri(surface_value))))
+        surface_path = Path(_uri(surface_value))
+        surface = stack.enter_context(rasterio.open(surface_path))
         if surface.crs is None:
             raise NeedsInputError("LiDAR 高度栅格缺少坐标系")
+        metadata_scale = float(surface.scales[0]) if surface.scales and surface.scales[0] is not None else 1.0
+        metadata_offset = float(surface.offsets[0]) if surface.offsets and surface.offsets[0] is not None else 0.0
+        explicit_scale = arguments.get("height_scale")
+        explicit_offset = arguments.get("height_offset")
+        height_scale = float(explicit_scale) if explicit_scale is not None else metadata_scale
+        height_offset = float(explicit_offset) if explicit_offset is not None else metadata_offset
+        height_unit = str(arguments.get("height_unit") or (surface.units[0] if surface.units else "") or "").strip()
+        scale_source = "explicit_parameter" if explicit_scale is not None else (
+            "raster_metadata" if metadata_scale != 1.0 or metadata_offset != 0.0 else "identity"
+        )
+        band_tags = surface.tags(1)
+
+        def tag_float(name: str) -> float | None:
+            try:
+                return float(band_tags[name]) if band_tags.get(name) is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        raw_min = tag_float("STATISTICS_MINIMUM")
+        raw_max = tag_float("STATISTICS_MAXIMUM")
+        if raw_min is None or raw_max is None:
+            preview_height = min(surface.height, 512)
+            preview_width = min(surface.width, 512)
+            preview = surface.read(1, out_shape=(preview_height, preview_width), masked=True)
+            preview_values = preview.compressed()
+            if preview_values.size:
+                raw_min = float(preview_values.min())
+                raw_max = float(preview_values.max())
+
+        filename_hint = surface_path.stem.lower().replace("-", "").replace("_", "")
+        forestry_task = any(term in context.task.prompt.lower() for term in ("林地", "森林", "树高", "郁闭度"))
+        is_uint8 = str(surface.dtypes[0]).lower() in {"uint8", "ubyte"}
+        uncalibrated = (
+            explicit_scale is None
+            and explicit_offset is None
+            and metadata_scale == 1.0
+            and metadata_offset == 0.0
+            and not height_unit
+        )
+        auto_decimeter = (
+            bool(arguments.get("auto_height_scale", True))
+            and input_is_height
+            and is_uint8
+            and uncalibrated
+            and forestry_task
+            and any(term in filename_hint for term in ("ndsm", "chm"))
+            and raw_max is not None
+            and raw_max >= 100
+        )
+        conversion_basis: str | None = None
+        if auto_decimeter:
+            height_scale = 0.1
+            height_offset = 0.0
+            height_unit = "m"
+            scale_source = "inferred_uint8_decimeter"
+            range_text = (
+                f"{raw_min:g}–{raw_max:g}" if raw_min is not None and raw_max is not None else "0–255"
+            )
+            conversion_basis = (
+                f"{surface_path.name} 为 nDSM/CHM，数据类型 uint8、原始值范围 {range_text}，"
+                "且未声明 Scale/Offset/Unit；直接按米会产生不合理林地高度，"
+                "因此按常见分米编码自动换算：高度(m)=DN×0.1，例如 220→22.0m"
+            )
+            warnings.append(f"自动高度单位换算：{conversion_basis}")
+        elif explicit_scale is not None or explicit_offset is not None:
+            conversion_basis = (
+                f"按任务参数换算：高度(m)=DN×{height_scale:g}{height_offset:+g}"
+            )
+            warnings.append(conversion_basis)
+        elif metadata_scale != 1.0 or metadata_offset != 0.0:
+            conversion_basis = (
+                f"按栅格元数据换算：高度=DN×{height_scale:g}{height_offset:+g}"
+                + (f" {height_unit}" if height_unit else "")
+            )
+            warnings.append(conversion_basis)
+
         local = polygons.to_crs(surface.crs)
         ground = None
+        ground_scale = 1.0
+        ground_offset = 0.0
         if ground_value is not None:
             ground_source = stack.enter_context(rasterio.open(Path(_uri(ground_value))))
             if ground_source.crs is None:
                 raise NeedsInputError("DTM 栅格缺少坐标系")
+            metadata_ground_scale = (
+                float(ground_source.scales[0])
+                if ground_source.scales and ground_source.scales[0] is not None
+                else 1.0
+            )
+            metadata_ground_offset = (
+                float(ground_source.offsets[0])
+                if ground_source.offsets and ground_source.offsets[0] is not None
+                else 0.0
+            )
+            ground_scale = float(
+                arguments["ground_scale"]
+                if arguments.get("ground_scale") is not None
+                else metadata_ground_scale
+            )
+            ground_offset = float(
+                arguments["ground_offset"]
+                if arguments.get("ground_offset") is not None
+                else metadata_ground_offset
+            )
             ground = stack.enter_context(
                 WarpedVRT(
                     ground_source,
@@ -450,11 +549,11 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
             surface_data = surface.read(1, window=window, masked=True).astype("float64")
             inside = geometry_mask([mapping(geometry)], out_shape=surface_data.shape, transform=surface.window_transform(window), invert=True)
             valid = inside & (~np.ma.getmaskarray(surface_data)) & np.isfinite(surface_data.data)
-            height = surface_data.data.copy()
+            height = surface_data.data * height_scale + height_offset
             if ground is not None:
                 ground_data = ground.read(1, window=window, masked=True).astype("float64")
                 valid &= (~np.ma.getmaskarray(ground_data)) & np.isfinite(ground_data.data)
-                height -= ground_data.data
+                height -= ground_data.data * ground_scale + ground_offset
             valid &= height >= float(arguments.get("minimum_height", 0.0))
             selected = height[valid]
             sample_counts.append(int(selected.size))
@@ -490,6 +589,13 @@ def vector_surface_height_stats(context: ToolContext, inputs: dict[str, Any], ar
             "field": field,
             "overall_mean_m": float(sum(valid_values) / len(valid_values)),
             "overall_max_m": float(max(valid_values)),
+            "height_scale": height_scale,
+            "height_offset": height_offset,
+            "height_unit": height_unit or "m_assumed",
+            "height_scale_source": scale_source,
+            "raw_min": raw_min,
+            "raw_max": raw_max,
+            "conversion_basis": conversion_basis,
         },
         warnings=warnings,
     )
