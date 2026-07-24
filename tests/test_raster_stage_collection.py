@@ -67,3 +67,35 @@ def test_raster_stage_collection_can_disable_copy_fallback(
         assert "copy_fallback=false" in str(exc)
     else:
         raise AssertionError("expected RuntimeError when copy fallback is disabled")
+
+
+def test_raster_stage_collection_reports_underlying_copy_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "Tile_13_wgs84.tif"
+    source.write_bytes(b"raster")
+
+    def deny_link(*_args, **_kwargs):
+        raise OSError("links disabled")
+
+    def deny_copy(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "symlink_to", deny_link)
+    monkeypatch.setattr(Path, "hardlink_to", deny_link)
+    monkeypatch.setattr("agent.tools.raster_workflows.shutil.copy2", deny_copy)
+
+    try:
+        raster_stage_collection(
+            _context(tmp_path),
+            {"rasters": [str(source)]},
+            {},
+        )
+    except RuntimeError as exc:
+        message = str(exc)
+        assert "No space left on device" in message
+        assert "源文件大小=" in message
+        assert "输出文件系统剩余=" in message
+    else:
+        raise AssertionError("expected the underlying copy error to be reported")

@@ -355,12 +355,12 @@ class WorkflowExecutor:
     ) -> dict[str, ToolResult]:
         """Recover the height vector left by pre-checkpoint floor-conversion failures."""
         error_path = output_dir / "error.log"
-        if not error_path.is_file():
-            return {}
+        previous_error = ""
         try:
-            previous_error = error_path.read_text(encoding="utf-8", errors="ignore")
+            if error_path.is_file():
+                previous_error = error_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
-            return {}
+            pass
         known_floor_failure = (
             "building_floors" in previous_error
             or "Cannot convert non-finite values" in previous_error
@@ -387,13 +387,13 @@ class WorkflowExecutor:
                 continue
             if suffix.lower() != ".shp" and not vector_path.is_file():
                 continue
-            if not known_floor_failure and not WorkflowExecutor._legacy_height_matches_inputs(
+            sources_current = WorkflowExecutor._legacy_sources_not_newer_than_output(
                 task,
                 plan,
-                output_dir,
                 node,
                 vector_path,
-            ):
+            )
+            if not known_floor_failure and not sources_current:
                 continue
             try:
                 import geopandas as gpd
@@ -438,21 +438,21 @@ class WorkflowExecutor:
                     "resumed_from_legacy_artifact": True,
                 },
                 warnings=[
-                    "检测到上次任务已完成建筑高度统计，仅楼层转换失败；"
-                    "本次从已有高度矢量续跑并跳过影像汇集、模型预测和矢量化"
+                    "检测到输出目录已有可读取的建筑高度矢量，且当前源数据不晚于该成果；"
+                    "本次从已有高度矢量续跑并跳过影像汇集、模型预测和矢量化。"
+                    "该成果来自检查点功能上线前的旧任务，建议完成后抽样核对"
                 ],
             )
         return recovered
 
     @staticmethod
-    def _legacy_height_matches_inputs(
+    def _legacy_sources_not_newer_than_output(
         task: TaskRequest,
         plan: WorkflowPlan,
-        output_dir: Path,
         height_node: WorkflowNode,
         height_path: Path,
     ) -> bool:
-        """Conservatively match old outputs to current source files without a checkpoint."""
+        """Reject a legacy artifact when any current direct source is newer than it."""
         assets = {asset.id: asset for asset in task.inputs}
         checks = 0
 
@@ -492,24 +492,13 @@ class WorkflowExecutor:
         for stage_node in plan.nodes:
             if stage_node.tool != "raster_stage_collection":
                 continue
-            stage_dir = output_dir / stage_node.id / "rasters"
             for asset_id in asset_references(stage_node.inputs):
                 asset = assets.get(asset_id)
                 if asset is None:
                     return False
                 source = Path(asset.uri)
-                candidate = stage_dir / source.name
-                if not candidate.is_file() and stage_dir.is_dir():
-                    candidate = next(
-                        (
-                            item
-                            for item in stage_dir.iterdir()
-                            if item.is_file() and item.name.endswith(f"_{source.name}")
-                        ),
-                        candidate,
-                    )
                 try:
-                    if not candidate.is_file() or candidate.stat().st_size != source.stat().st_size:
+                    if source.stat().st_mtime_ns > height_mtime:
                         return False
                 except OSError:
                     return False

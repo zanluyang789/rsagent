@@ -109,11 +109,6 @@ def test_legacy_building_height_recovery_skips_expensive_ancestors(tmp_path: Pat
         geometry=[Point(0, 0), Point(1, 0), Point(2, 0)],
         crs="EPSG:3857",
     ).to_file(height_path, encoding="utf-8")
-    (output_dir / "error.log").write_text("后续重试任务被取消", encoding="utf-8")
-    staged = output_dir / "stage" / "rasters"
-    staged.mkdir(parents=True)
-    (staged / optical.name).write_bytes(optical.read_bytes())
-
     calls = {
         "stage": 0,
         "model": 0,

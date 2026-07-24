@@ -71,9 +71,23 @@ def raster_stage_collection(context: ToolContext, inputs: dict[str, Any], argume
                     shutil.copy2(source, target)
                     materialization_counts["copy"] += 1
                 except OSError as exc:
+                    try:
+                        if target.exists():
+                            target.unlink()
+                    except OSError:
+                        pass
+                    try:
+                        usage = shutil.disk_usage(output_dir)
+                        storage_detail = (
+                            f"源文件大小={source.stat().st_size} bytes，"
+                            f"输出文件系统剩余={usage.free} bytes"
+                        )
+                    except OSError:
+                        storage_detail = "无法读取源文件大小或输出文件系统剩余空间"
                     raise RuntimeError(
                         f"无法为模型准备影像输入：{source}；"
-                        "符号链接、硬链接和文件复制均失败，请检查输入读取及输出写入权限和剩余空间"
+                        f"符号链接、硬链接和文件复制均失败；底层错误={type(exc).__name__}: {exc}；"
+                        f"{storage_detail}；请检查输入读取权限、输出写入权限、磁盘空间及平台配额"
                     ) from exc
 
     used_names: set[str] = set()
