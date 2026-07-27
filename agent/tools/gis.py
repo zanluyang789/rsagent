@@ -293,6 +293,72 @@ def vector_buffer(context: ToolContext, inputs: dict[str, Any], arguments: dict[
     return ToolResult(artifacts=[_artifact(output, "缓冲区")], metrics={"feature_count": len(result), "distance_m": distance})
 
 
+def raster_center_buffer(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
+    """Create a meter-based buffer around the geographic center of a raster."""
+    try:
+        import rasterio
+        from shapely.geometry import Point
+    except ImportError as exc:
+        raise RuntimeError("栅格中心点缓冲区需要 rasterio、geopandas 和 shapely") from exc
+
+    gpd, _, _, _ = _geo_imports()
+    source = Path(_uri(inputs["input"]))
+    distance = float(arguments["distance"])
+    if distance <= 0:
+        raise ValueError("缓冲距离必须大于 0 米")
+
+    with rasterio.open(source) as raster:
+        if raster.crs is None:
+            raise NeedsInputError(f"影像 {source.name} 缺少 CRS，无法生成米制中心点缓冲区")
+        original_crs = raster.crs
+        center_x = float((raster.bounds.left + raster.bounds.right) / 2.0)
+        center_y = float((raster.bounds.bottom + raster.bounds.top) / 2.0)
+
+    center = gpd.GeoDataFrame(
+        {"source": [source.name], "radius_m": [distance]},
+        geometry=[Point(center_x, center_y)],
+        crs=original_crs,
+    )
+    warnings: list[str] = []
+    requested_working_crs = arguments.get("working_crs")
+    if requested_working_crs:
+        working = center.to_crs(requested_working_crs)
+        used_working_crs = str(working.crs)
+    elif center.crs.is_geographic:
+        estimated = center.estimate_utm_crs()
+        if estimated is None:
+            raise NeedsInputError("无法自动估算影像中心点的米制投影，请提供 working_crs")
+        working = center.to_crs(estimated)
+        used_working_crs = str(working.crs)
+        warnings.append(f"缓冲区使用影像中心点所在局部 UTM 投影 {used_working_crs}")
+    else:
+        working = center
+        used_working_crs = str(working.crs)
+
+    result = working.copy()
+    working_center_x = float(working.geometry.iloc[0].x)
+    working_center_y = float(working.geometry.iloc[0].y)
+    result.geometry = working.geometry.buffer(distance)
+    if result.crs != center.crs:
+        result = result.to_crs(center.crs)
+
+    output = _output_path(context, arguments, "raster_center_buffer")
+    _write_vector(result, output)
+    return ToolResult(
+        artifacts=[_artifact(output, "影像中心点缓冲区")],
+        metrics={
+            "source": str(source),
+            "feature_count": 1,
+            "distance_m": distance,
+            "source_crs": str(original_crs),
+            "working_crs": used_working_crs,
+            "center_source_crs": [center_x, center_y],
+            "center_working_crs": [working_center_x, working_center_y],
+        },
+        warnings=warnings,
+    )
+
+
 def vector_add_area(context: ToolContext, inputs: dict[str, Any], arguments: dict[str, Any]) -> ToolResult:
     gpd, _, _, _ = _geo_imports()
     gdf = gpd.read_file(_uri(inputs["input"]))

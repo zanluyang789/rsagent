@@ -70,6 +70,38 @@ def test_explicit_workflow() -> None:
     assert plan.nodes[0].tool == "inspect_asset"
 
 
+def test_raster_inspect_metrics_to_vector_buffer_is_rewritten() -> None:
+    task = TaskRequest.from_message(
+        {
+            "taskId": "raster-center-buffer",
+            "messageContent": {
+                "prompt": "以影像中心点生成5km缓冲区",
+                "inputs": [{"id": "image", "uri": "/data/image.tif", "kind": "raster"}],
+                "workflow": {
+                    "name": "center-buffer",
+                    "nodes": [
+                        {"id": "inspect", "tool": "inspect_asset", "inputs": {"input": "asset:image"}},
+                        {
+                            "id": "buffer",
+                            "tool": "vector_buffer",
+                            "depends_on": ["inspect"],
+                            "inputs": {"input": "node:inspect#metrics"},
+                            "arguments": {"distance": 5000},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    plan = planner().plan(task)
+
+    assert plan.nodes[1].tool == "raster_center_buffer"
+    assert plan.nodes[1].inputs == {"input": "asset:image"}
+    assert plan.nodes[1].arguments["distance"] == 5000
+    assert not plan.missing_requirements
+
+
 def test_unknown_asset_reference_becomes_missing_requirement() -> None:
     task = TaskRequest(
         prompt="对我上传的 shp 增加面积字段",

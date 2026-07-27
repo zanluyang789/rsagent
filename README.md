@@ -10,6 +10,9 @@
 - command、HTTP、`docker_job`、`docker_service` 四种模型适配器；按 capability、CPU/CUDA/NPU、x86_64/aarch64 和优先级选择模型。
 - 智能体容器可通过 Docker Socket 自动拉起、检查、复用后台推理服务，也可运行一次性模型容器。
 - 矢量平滑、合并、面积筛选、缓冲套合、面积字段、拓扑修复、重投影、数量/面积统计、停车利用率。
+- 支持直接按带 CRS 影像的地理中心点生成米制缓冲区；如果 DeepSeek 错把
+  `inspect_asset` 的栅格检查结果传给 `vector_buffer`，规划收尾阶段会自动改写为
+  `raster_center_buffer`，避免把 GeoTIFF 当成矢量文件读取。
 - NDVI 分块计算及 `<0.2`、`0.2–0.5`、`>0.5` 分级统计。
 - 耕地坡度/NDVI 任务会自动区分多景 Tile、地面 DEM/DTM、nDSM 和预计算 NDVI：七分类模型只接收
   光学 Tile；坡度优先使用地面 DEM/DTM，并按 `<15°`、`15–25°`、`>25°` 输出分级 Shapefile 和面积；

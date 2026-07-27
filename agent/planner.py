@@ -981,6 +981,7 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         self._normalize_directory_building_height_workflow(task, plan)
         self._normalize_directory_cropland_workflow(task, plan)
         self._normalize_directory_height_workflow(task, plan)
+        self._normalize_raster_center_buffer_workflow(task, plan)
         self._expand_categorical_model_outputs(task, plan)
         self._preserve_batch_model_artifacts(plan)
         self._remove_unsolicited_vector_optimization(task, plan)
@@ -1035,6 +1036,35 @@ JSON 结构：{"name":"...","summary":"...","intents":[],"nodes":[{"id":"n1","to
         plan.missing_requirements = list(dict.fromkeys(plan.missing_requirements))
         plan.assumptions = list(dict.fromkeys(plan.assumptions))
         return plan
+
+    @staticmethod
+    def _normalize_raster_center_buffer_workflow(task: TaskRequest, plan: WorkflowPlan) -> None:
+        """Repair plans that feed raster inspection metrics to vector_buffer."""
+        assets = {asset.id: asset for asset in task.inputs}
+        nodes = {node.id: node for node in plan.nodes}
+        for node in plan.nodes:
+            if node.tool != "vector_buffer":
+                continue
+            input_value = node.inputs.get("input")
+            if not isinstance(input_value, str) or not input_value.startswith("node:"):
+                continue
+            source_id = input_value.split(":", 1)[1].partition("#")[0]
+            source_node = nodes.get(source_id)
+            if source_node is None or source_node.tool != "inspect_asset":
+                continue
+            inspected_value = source_node.inputs.get("input")
+            if not isinstance(inspected_value, str) or not inspected_value.startswith("asset:"):
+                continue
+            asset_id = inspected_value.split(":", 1)[1]
+            asset = assets.get(asset_id)
+            if asset is None or asset.kind.value != "raster":
+                continue
+            node.tool = "raster_center_buffer"
+            node.inputs = {"input": inspected_value}
+            plan.assumptions.append(
+                f"节点 {node.id} 原计划把影像检查结果交给矢量缓冲工具，"
+                f"已自动改为按影像 {Path(asset.uri).name} 的地理中心点生成米制缓冲区"
+            )
 
     @staticmethod
     def _raster_overlap_requested(prompt: str) -> bool:

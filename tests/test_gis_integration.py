@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import geopandas as gpd
@@ -93,6 +94,54 @@ def test_inspect_then_area_and_stats_workflow(tmp_path: Path) -> None:
     assert result.metrics["n3"]["total_area_m2"] > 0
     assert result.metrics["n2"]["area_crs"] == "ESRI:102025"
     assert result.metrics["n3"]["area_crs"] == "ESRI:102025"
+
+
+def test_raster_center_buffer_plan_is_repaired_and_executed(tmp_path: Path) -> None:
+    source = tmp_path / "image.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=100,
+        height=100,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32650",
+        transform=from_origin(400000, 4800000, 1, 1),
+    ) as dst:
+        dst.write(np.ones((100, 100), dtype="uint8"), 1)
+
+    agent = AnalysisAgent(settings(tmp_path))
+    result = agent.handle(
+        {
+            "taskId": "raster-center-buffer",
+            "messageContent": {
+                "prompt": "以影像中心点生成5km缓冲区",
+                "inputs": [{"id": "image", "uri": str(source), "kind": "raster"}],
+                "workflow": {
+                    "name": "center-buffer",
+                    "nodes": [
+                        {"id": "inspect", "tool": "inspect_asset", "inputs": {"input": "asset:image"}},
+                        {
+                            "id": "buffer",
+                            "tool": "vector_buffer",
+                            "depends_on": ["inspect"],
+                            "inputs": {"input": "node:inspect#metrics"},
+                            "arguments": {"distance": 5000},
+                        },
+                    ],
+                },
+            },
+        }
+    )
+
+    assert result.status == "completed"
+    assert result.plan.nodes[1].tool == "raster_center_buffer"
+    output_artifact = next(artifact for artifact in result.artifacts if artifact.title == "影像中心点缓冲区")
+    output = gpd.read_file(output_artifact.uri)
+    assert len(output) == 1
+    assert output.crs.to_epsg() == 32650
+    assert math.isclose(float(output.geometry.area.iloc[0]), math.pi * 5000**2, rel_tol=0.01)
 
 
 def test_ndvi_workflow(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from ..registry import ToolRegistry, ToolSpec
 from .gis import (
     inspect_asset,
+    raster_center_buffer,
     raster_ndvi,
     vector_add_area,
     vector_buffer,
@@ -77,6 +78,7 @@ def build_tool_registry() -> ToolRegistry:
     add("vector_filter_area", "面积筛选", "使用投影坐标下的平方米面积保留指定范围图斑。", vector_filter_area, categories=["vector", "postprocess"], input_kinds=["vector"], output_kinds=["vector"], parameters={"min_area": "m2", "max_area": "m2 optional", "area_crs": "optional projected CRS"}, requirements=["输入必须有 CRS，或提供 area_crs"])
     add("vector_clip", "矢量套合", "按掩膜裁剪，或保留相交/完全位于掩膜内的图斑。", vector_clip, categories=["vector", "overlay"], input_kinds=["vector", "vector"], output_kinds=["vector"], parameters={"mode": "clip|select_intersects|select_within"}, requirements=["两个输入必须有 CRS"])
     add("vector_buffer", "缓冲区", "在投影坐标下生成米制缓冲区；地理坐标会先转换到局部投影。", vector_buffer, categories=["vector", "overlay"], input_kinds=["vector"], output_kinds=["vector"], parameters={"distance": "meters", "working_crs": "optional"})
+    add("raster_center_buffer", "影像中心点缓冲区", "读取栅格地理范围，以影像中心点生成指定半径的米制缓冲区矢量；地理坐标会自动使用局部 UTM 投影。", raster_center_buffer, categories=["raster", "vector", "overlay"], input_kinds=["raster"], output_kinds=["vector"], parameters={"distance": "meters", "working_crs": "optional"}, requirements=["栅格必须具有 CRS"])
     add("vector_add_area", "增加面积字段", "增加面积字段并计算每个图斑的平方米面积。", vector_add_area, categories=["vector", "statistics"], input_kinds=["vector"], output_kinds=["vector"], parameters={"field": "default area_m2", "area_crs": "optional"})
     add("vector_repair", "拓扑检查修复", "检查无效几何并使用 make_valid 修复，输出修复前后统计。", vector_repair, categories=["vector", "qa"], input_kinds=["vector"], output_kinds=["vector", "metrics"])
     add("vector_reproject", "坐标转换", "把矢量转换到明确指定的目标 CRS。", vector_reproject, categories=["vector", "crs"], input_kinds=["vector"], output_kinds=["vector"], parameters={"target_crs": "required EPSG/WKT", "source_crs": "required only if input lacks CRS"}, requirements=["CGCS2000 三度带必须确定中央经线或 EPSG"])
